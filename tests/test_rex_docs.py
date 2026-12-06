@@ -39,7 +39,7 @@ REQUIRED = (
     "Superlogical.RexServer",
     "https://pkgs.superlogical.com/rex/winget",
     "tailscale.md",
-    "rex --version",
+    "rex version",
     "pacman -Q little-arms",
     "0.0.0.0",
 )
@@ -52,6 +52,7 @@ class RexDocsTest(unittest.TestCase):
         for phrase in REQUIRED:
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
+        self.assertNotIn("rex --version", text)
 
     def test_indexes_and_agents_point_to_one_source(self) -> None:
         readme = (ROOT / "README.md").read_text()

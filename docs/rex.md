@@ -119,7 +119,7 @@ Rex attaches to remote Rex servers over SSH. Use your personal Tailscale tailnet
 
 Each environment repository's doctor or verification pass checks the Rex pieces it owns:
 
-1. **CLI present:** `rex --version` succeeds and `rex` is on `PATH` (including `~/.local/bin` for `--user` installs).
+1. **CLI present:** `rex version` succeeds and `rex` is on `PATH` (including `~/.local/bin` for `--user` installs).
 2. **Configuration valid:** `~/.config/rex/init.lua` (or `%AppData%\rex\init.lua` on a Windows host) exists when managed, and `rex config reload` exits cleanly against a running server.
 3. **Server running:** On Linux and WSL2 with systemd, the user systemd service installed by `rex server install` is active; without systemd, the local user server is reachable.
 4. **Desktop client present where expected:** On macOS, `Rex.app` is installed via the `rex-app` cask; on Omarchy, `omarchy/little-arms` is installed (`pacman -Q little-arms`) and Rex updates remain managed by `omarchy update`.
