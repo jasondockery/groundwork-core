@@ -6,6 +6,8 @@ Environment repos install cliamp, install the runtime tools below, and run the h
 
 Reviewed on 2026-11-09 against cliamp v2.4.0, commit `a8386f83cf0d3a0c71cda7b3cf1288eea1e3aaef`.
 
+Rechecked on 2026-12-25 against cliamp v3.1.0, commit `a10f10f5f08225dd9b38bc88b64eb6b4b26215da` (tagged 2026-12-20). Starting in cliamp v3.0, upstream moved SoundCloud, Mixcloud, and YouTube Music out of core into standalone WebAssembly plugins (`cliamp/provider-soundcloud`, `cliamp/provider-mixcloud`, `cliamp/provider-ytmusic`), ignores legacy `[soundcloud]` and `[mixcloud]` sections in `config.toml` without warning, and reads plugin settings from `[plugins.soundcloud]` and `[plugins.mixcloud]` after `cliamp plugins install`. `cliamp/defaults.toml` keeps the v2.x `[soundcloud]` and `[mixcloud]` keys for now; OS repos targeting cliamp v3.x need a follow-up decision on plugin installation and permission approval. Direct URLs, public `yt-dlp` search, podcasts, radio, and the config directory search order are unchanged in v3.1.0.
+
 ## What is turned on
 
 `cliamp/defaults.toml` holds two settings. Upstream ships both providers off. `enabled = true` turns on in-app search and browse. A pasted URL still plays when the provider is off. That is upstream behavior, from [soundcloud.md](https://github.com/bjarneo/cliamp/blob/v2.4.0/docs/soundcloud.md) and [mixcloud.md](https://github.com/bjarneo/cliamp/blob/v2.4.0/docs/mixcloud.md).

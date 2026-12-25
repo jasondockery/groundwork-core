@@ -80,11 +80,14 @@ class CliampDocsTests(unittest.TestCase):
         for text in (contract, decision, readme):
             self.assertIn("v2.4.0", text)
             self.assertIn("2026-11-09", text)
+            self.assertIn("v3.1.0", text)
+            self.assertIn("2026-12-25", text)
             self.assertIn("0600", text)
             self.assertIn("0700", text)
             self.assertIn("78", text)
         for text in (contract, decision):
             self.assertIn("a8386f83cf0d3a0c71cda7b3cf1288eea1e3aaef", text)
+            self.assertIn("a10f10f5f08225dd9b38bc88b64eb6b4b26215da", text)
             self.assertIn("radios.toml", text)
             self.assertIn("librivox.org/rss/47", text)
             self.assertIn("128", text)

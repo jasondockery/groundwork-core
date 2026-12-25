@@ -6,8 +6,9 @@ Data and one reference merge helper for the contract in
 Environment repos install cliamp, put the runtime tools on `PATH`, and run the
 helper. This directory installs nothing and does not choose a config path.
 
-Reviewed against cliamp v2.4.0 on 2026-11-09. The decision record names the
-commit and the upstream pages that were read.
+Reviewed against cliamp v2.4.0 on 2026-11-09 and rechecked against cliamp v3.1.0
+on 2026-12-25. The decision record names the commits, upstream pages read, and
+the cliamp v3.x Wasm plugin shift for SoundCloud and Mixcloud.
 
 ## defaults.toml
 
