@@ -24,7 +24,7 @@ usage() {
 
 validate_max_bytes() {
   case "$MAX_BYTES" in
-    ''|0|*[!0-9]*)
+    ''|0*|*[!0-9]*)
       printf 'gw-clip: GW_CLIP_MAX_BYTES must be a positive integer\n' >&2
       exit 2
       ;;
@@ -203,7 +203,7 @@ elif [ "$os" = "Linux" ]; then
       printf "%s\n" "gw-clip: no active remote Wayland session in $XDG_RUNTIME_DIR" >&2
       exit 1
     elif [ "$count" -gt 1 ]; then
-      printf "%s\n" "gw-clip: multiple remote Wayland displays in $XDG_RUNTIME_DIR; set WAYLAND_DISPLAY" >&2
+      printf "%s\n" "gw-clip: multiple remote Wayland displays in $XDG_RUNTIME_DIR; set WAYLAND_DISPLAY on the remote side or remove stale sockets" >&2
       exit 1
     fi
     WAYLAND_DISPLAY="$found"
@@ -252,7 +252,7 @@ elif [ "$os" = "Linux" ]; then
       printf "%s\n" "gw-clip: no active remote Wayland session in $XDG_RUNTIME_DIR" >&2
       exit 1
     elif [ "$count" -gt 1 ]; then
-      printf "%s\n" "gw-clip: multiple remote Wayland displays in $XDG_RUNTIME_DIR; set WAYLAND_DISPLAY" >&2
+      printf "%s\n" "gw-clip: multiple remote Wayland displays in $XDG_RUNTIME_DIR; set WAYLAND_DISPLAY on the remote side or remove stale sockets" >&2
       exit 1
     fi
     WAYLAND_DISPLAY="$found"
@@ -287,19 +287,27 @@ else:
     local_read = ["wl-paste", "--no-newline"]
     local_write = ["wl-copy", "--type", "text/plain;charset=utf-8"]
 
-ssh_cmd = ["ssh", "-T", "--", ssh_target, remote_cmd]
-
 if mode == "push":
+    ssh_cmd = ["ssh", "-T", "--", ssh_target, remote_cmd]
     src_cmd, dst_cmd = local_read, ssh_cmd
     src_label, dst_label = "local clipboard", "remote clipboard"
+    src_is_ssh, dst_is_ssh = False, True
     dst_detach = False
 else:
+    ssh_cmd = ["ssh", "-T", "-n", "--", ssh_target, remote_cmd]
     src_cmd, dst_cmd = ssh_cmd, local_write
     src_label, dst_label = "remote clipboard", "local clipboard"
+    src_is_ssh, dst_is_ssh = True, False
     dst_detach = (local_os == "Linux")
 
 try:
-    proc = subprocess.Popen(src_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    proc = subprocess.Popen(
+        src_cmd,
+        stdin=subprocess.DEVNULL if src_is_ssh else None,
+        stdout=subprocess.PIPE,
+        stderr=None if src_is_ssh else subprocess.PIPE,
+        env=env,
+    )
 except FileNotFoundError:
     sys.stderr.write(f"gw-clip: command not found: {src_cmd[0]}\n")
     sys.exit(1)
@@ -319,14 +327,18 @@ if len(data) > max_bytes:
     sys.stderr.write(f"gw-clip: {src_label} exceeds size limit ({max_bytes} bytes)\n")
     sys.exit(1)
 
-err = proc.stderr.read()
+err = proc.stderr.read() if proc.stderr is not None else b""
 rc = proc.wait()
 if rc != 0:
     msg = err.decode("utf-8", errors="replace").strip()
     if msg:
         sys.stderr.write(msg + "\n")
-    else:
+    elif not src_is_ssh:
         sys.stderr.write(f"gw-clip: failed to read {src_label}\n")
+    sys.exit(1)
+
+if len(data) == 0:
+    sys.stderr.write(f"gw-clip: {src_label} is empty\n")
     sys.exit(1)
 
 if b"\x00" in data:
@@ -342,6 +354,9 @@ try:
     if dst_detach:
         res = subprocess.run(dst_cmd, input=data, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, env=env)
+    elif dst_is_ssh:
+        res = subprocess.run(dst_cmd, input=data, stdout=subprocess.DEVNULL,
+                             stderr=None, env=env)
     else:
         res = subprocess.run(dst_cmd, input=data, stdout=subprocess.DEVNULL,
                              stderr=subprocess.PIPE, env=env)
@@ -351,11 +366,11 @@ except FileNotFoundError:
 
 if res.returncode != 0:
     msg = ""
-    if not dst_detach and res.stderr:
+    if not dst_detach and not dst_is_ssh and res.stderr:
         msg = res.stderr.decode("utf-8", errors="replace").strip()
     if msg:
         sys.stderr.write(msg + "\n")
-    else:
+    elif not dst_is_ssh:
         sys.stderr.write(f"gw-clip: failed to write {dst_label}\n")
     sys.exit(1)
 ' "$mode" "$local_os" "$ssh_target" "$remote_cmd" "$MAX_BYTES"

@@ -28,15 +28,21 @@ gw-clip pull <host>
   Binary data (images, archives, invalid byte sequences) is rejected before
   writing to the destination clipboard.
 - **Size cap:** payloads are capped at `1048576` bytes (1 MiB) by default.
-  `GW_CLIP_MAX_BYTES` may override the limit with a positive integer byte count.
-  Oversized payloads fail cleanly without modifying the destination clipboard.
+  `GW_CLIP_MAX_BYTES` may override the limit with a positive integer byte count
+  (no leading zeros). Oversized payloads fail cleanly without modifying the
+  destination clipboard.
+- **Non-empty payloads:** an empty source clipboard is refused with a clear
+  message on both macOS and Linux rather than clearing the destination
+  clipboard.
 - **Exact text preservation:** trailing newlines are preserved as-is; neither
   `push` nor `pull` adds or strips a final newline.
 
 ## Transport
 
-- **SSH over Tailscale only:** `gw-clip` uses ordinary `ssh -T` to the peer's
-  verified MagicDNS name from `tailscale status --json`.
+- **SSH over Tailscale only:** `gw-clip` uses ordinary `ssh -T` (and `-n` with
+  detached stdin on `pull`) to the peer's verified MagicDNS name from
+  `tailscale status --json`, inheriting stderr so Tailscale SSH check-mode
+  reauthentication prompts stream live.
 - **No new daemon, no new port, no cloud service:** it rides on the existing
   SSH and Tailscale policy documented in [Tailscale](tailscale.md).
 - **Tailnet peer verification:** before invoking `ssh`, `gw-clip` checks
@@ -65,8 +71,9 @@ local and remote sides resolve the Wayland session in this order:
    sockets (`-S`, ignoring `.lock` files):
    - If exactly one socket exists, export its basename as `WAYLAND_DISPLAY`.
    - If zero sockets exist, fail clearly (no active Wayland session).
-   - If more than one socket exists, fail clearly and ask the user to set
-     `WAYLAND_DISPLAY`.
+   - If more than one socket exists, fail clearly and instruct the user to set
+     `WAYLAND_DISPLAY` (on the remote side, since SSH does not forward it) or
+     remove stale sockets.
 
 ## Safety
 
@@ -75,9 +82,11 @@ local and remote sides resolve the Wayland session in this order:
   and never echo clipboard bytes.
 - **Never write clipboard contents to disk:** payloads stay in memory and pipes.
   No temporary files, caches, or history files are created.
-- **Fail before clobbering:** `push` validates the local clipboard before
-  opening SSH; `pull` validates the remote clipboard before invoking the local
-  clipboard writer. A failed transfer leaves the destination clipboard intact.
+- **Fail before clobbering on validation failures:** `push` validates the local
+  clipboard (non-empty, UTF-8, within size cap) before opening SSH; `pull`
+  validates the remote clipboard before invoking the local clipboard writer. A
+  validation failure leaves the destination clipboard intact. (A dropped SSH
+  connection mid-`push` can still leave a truncated remote clipboard.)
 - **Fail closed on peer checks:** if `tailscale` is unavailable, not running, or
   does not list `<host>` as a peer, `gw-clip` refuses the transfer.
 

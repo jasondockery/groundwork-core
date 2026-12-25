@@ -170,9 +170,17 @@ exit 2
             self.local_bin / "ssh",
             f"""#!/usr/bin/env bash
 printf '%s\\n' "$@" > "{self.ssh_log}"
+if [ -n "${{FAKE_SSH_STDERR_MSG:-}}" ]; then
+  printf '%s\\n' "${{FAKE_SSH_STDERR_MSG}}" >&2
+fi
+if [ -n "${{FAKE_SSH_WAIT_FILE:-}}" ]; then
+  while [ ! -f "${{FAKE_SSH_WAIT_FILE}}" ]; do
+    sleep 0.05
+  done
+fi
 while [ $# -gt 0 ]; do
   case "$1" in
-    -T) shift ;;
+    -T|-n) shift ;;
     --) shift; break ;;
     *) break ;;
   esac
@@ -347,9 +355,10 @@ exec env -i "${{env_args[@]}}" /bin/sh -c "$remote_cmd"
                 self.assertEqual(r.returncode, 2)
                 self.assertFalse(self.ssh_log.exists())
 
-        for bad_max in ("0", "-5", "abc"):
-            r = self.run_clip("push", "omarchy", extra_env={"GW_CLIP_MAX_BYTES": bad_max})
-            self.assertEqual(r.returncode, 2)
+        for bad_max in ("0", "00", "000", "016", "-5", "abc"):
+            with self.subTest(bad_max=bad_max):
+                r = self.run_clip("push", "omarchy", extra_env={"GW_CLIP_MAX_BYTES": bad_max})
+                self.assertEqual(r.returncode, 2)
 
     def test_size_cap_enforced_without_logging_or_clobbering(self) -> None:
         remote_xdg = self.make_wayland_dir("remote-xdg-cap", ("wayland-1",))
@@ -453,6 +462,7 @@ exec env -i "${{env_args[@]}}" /bin/sh -c "$remote_cmd"
         )
         self.assertEqual(r.returncode, 1)
         self.assertIn("multiple remote Wayland displays", r.stderr)
+        self.assertIn("on the remote side or remove stale sockets", r.stderr)
 
         r = self.run_clip(
             "push",
@@ -475,6 +485,76 @@ exec env -i "${{env_args[@]}}" /bin/sh -c "$remote_cmd"
         )
         self.assertEqual(r.returncode, 1)
         self.assertIn("remote Wayland socket not found", r.stderr)
+
+    def test_empty_clipboard_refused_without_clobbering(self) -> None:
+        remote_xdg = self.make_wayland_dir("remote-xdg-empty", ("wayland-1",))
+        self.local_clip.write_bytes(b"")
+        self.remote_clip.write_text("keep-remote")
+
+        r = self.run_clip(
+            "push",
+            "omarchy",
+            extra_env={"FAKE_REMOTE_XDG_RUNTIME_DIR": str(remote_xdg)},
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("local clipboard is empty", r.stderr)
+        self.assertFalse(self.ssh_log.exists(), "push must refuse empty clipboard before ssh")
+        self.assertEqual(self.remote_clip.read_text(), "keep-remote")
+
+        # Pull with empty remote clipboard leaves local clipboard untouched.
+        self.local_clip.write_text("keep-local")
+        self.remote_clip.write_bytes(b"")
+        r = self.run_clip(
+            "pull",
+            "omarchy",
+            extra_env={"FAKE_REMOTE_XDG_RUNTIME_DIR": str(remote_xdg)},
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("remote clipboard is empty", r.stderr)
+        self.assertEqual(self.local_clip.read_text(), "keep-local")
+
+    def test_ssh_stderr_streams_live_and_pull_detaches_stdin(self) -> None:
+        remote_xdg = self.make_wayland_dir("remote-xdg-stream", ("wayland-1",))
+        self.local_clip.write_text("push-stream-ok")
+        self.remote_clip.write_text("pull-stream-ok")
+
+        for mode in ("push", "pull"):
+            with self.subTest(mode=mode):
+                gate = self.state / f"gate-{mode}"
+                if gate.exists():
+                    gate.unlink()
+                env = {
+                    "PATH": f"{self.local_bin}:{os.environ['PATH']}",
+                    "HOME": str(self.home),
+                    "TMPDIR": str(self.root / "tmp"),
+                    "FAKE_REMOTE_XDG_RUNTIME_DIR": str(remote_xdg),
+                    "FAKE_SSH_STDERR_MSG": "To authenticate, visit: https://login.tailscale.example/a/123",
+                    "FAKE_SSH_WAIT_FILE": str(gate),
+                }
+                (self.root / "tmp").mkdir(exist_ok=True)
+                proc = subprocess.Popen(
+                    [str(HELPER), mode, "omarchy"],
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    # Must receive the reauth prompt BEFORE releasing the gate.
+                    line = proc.stderr.readline()
+                    self.assertIn("https://login.tailscale.example/a/123", line)
+                    gate.write_text("go")
+                    out, rest_err = proc.communicate(timeout=5)
+                    self.assertEqual(proc.returncode, 0, rest_err)
+                    self.assertEqual(out, "")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+
+        ssh_args = self.ssh_log.read_text().splitlines()
+        self.assertIn("-n", ssh_args, "pull must pass -n to ssh")
 
     def test_bash_32_compatible_invocation(self) -> None:
         if not Path("/bin/bash").is_file():
