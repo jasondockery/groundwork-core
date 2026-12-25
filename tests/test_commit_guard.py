@@ -51,11 +51,15 @@ class GuardTest(unittest.TestCase):
                               input=f"refs/heads/main {local} refs/heads/main {remote}\n")
 
     def test_valid_commit(self):
-        self.assertEqual(self.msg_check("feat: x\n").returncode, 0)
-        self.assertEqual(self.msg_check("feat: x\n# Co-authored-by: a\n").returncode, 0)
-        self.assertEqual(self.msg_check("feat: x\n\nAgent-Session: abc-123\n").returncode, 0)
-        env = dict(self.env, GIT_AUTHOR_EMAIL="someone@gmail.com")
-        self.assertEqual(self.msg_check("feat: x\n", env=env).returncode, 0)
+        with self.subTest("plain"):
+            self.assertEqual(self.msg_check("feat: x\n").returncode, 0)
+        with self.subTest("comment line"):
+            self.assertEqual(self.msg_check("feat: x\n# Co-authored-by: a\n").returncode, 0)
+        with self.subTest("Agent-Session trailer"):
+            self.assertEqual(self.msg_check("feat: x\n\nAgent-Session: abc-123\n").returncode, 0)
+        with self.subTest("personal email"):
+            env = dict(self.env, GIT_AUTHOR_EMAIL="someone@gmail.com")
+            self.assertEqual(self.msg_check("feat: x\n", env=env).returncode, 0)
 
     def test_bad_trailer_any_case(self):
         for t in ("Co-authored-by: A <a@example.com>", "CO-AUTHORED-BY: A", "  co-Authored-By : A"):
