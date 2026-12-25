@@ -474,8 +474,13 @@ def _compact_sample_for_history(
     mem_total, _ = _parse_nonneg_int(machine.get("memory_total_bytes"), 0)
     swap_total, _ = _parse_nonneg_int(machine.get("swap_total_bytes"), 0)
     memory = sample.get("memory") if isinstance(sample.get("memory"), dict) else {}
-    avail_b, _ = _parse_nonneg_int(memory.get("available_bytes"), 0)
-    swap_used_b, _ = _parse_nonneg_int(memory.get("swap_used_bytes"), 0)
+    has_avail = "available_bytes" in memory and memory.get("available_bytes") is not None
+    avail_val, avail_ok = _parse_nonneg_int(memory.get("available_bytes"), 0) if has_avail else (0, False)
+    avail_b: int | None = avail_val if (has_avail and avail_ok) else None
+
+    has_swap = "swap_used_bytes" in memory and memory.get("swap_used_bytes") is not None
+    swap_val, swap_ok = _parse_nonneg_int(memory.get("swap_used_bytes"), 0) if has_swap else (0, False)
+    swap_used_b: int | None = swap_val if (has_swap and swap_ok) else None
 
     proc_records: list[dict[str, Any]] = []
     for proc in sample.get("processes") or []:
@@ -599,9 +604,11 @@ def evaluate_sample(
         if not isinstance(past, dict):
             continue
         past_epoch, pe_ok = _parse_nonneg_float(past.get("epoch"), 0.0)
-        past_swap, ps_ok = _parse_nonneg_int(past.get("swap_used_bytes"), 0)
-        if pe_ok and ps_ok:
-            swap_history.append((past_epoch, past_swap))
+        raw_past_swap = past.get("swap_used_bytes")
+        if raw_past_swap is not None:
+            past_swap, ps_ok = _parse_nonneg_int(raw_past_swap, 0)
+            if pe_ok and ps_ok:
+                swap_history.append((past_epoch, past_swap))
         past_procs = past.get("processes")
         if isinstance(past_procs, list):
             # Aggregate per distinct sample so multiple instances of the same
@@ -981,7 +988,15 @@ def select_notifications(
     """Select findings that cross the notify bar and are not in cooldown."""
     min_rank = SEVERITY_RANK.get(min_severity, SEVERITY_RANK["warn"])
     raw_sent = notify_state.get("sent") if isinstance(notify_state, dict) else None
-    sent_map = dict(raw_sent) if isinstance(raw_sent, dict) else {}
+    sent_map: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_sent, dict):
+        for k, v in raw_sent.items():
+            if not isinstance(k, str) or not isinstance(v, dict):
+                continue
+            ep, ep_ok = _parse_nonneg_float(v.get("epoch"), 0.0)
+            if not ep_ok or v.get("epoch") is None:
+                continue
+            sent_map[k] = {"epoch": ep, "severity": str(v.get("severity") or "info")}
     to_notify: list[dict[str, Any]] = []
 
     for item in findings:
@@ -993,7 +1008,7 @@ def select_notifications(
         prev = sent_map.get(key)
         should_send = True
         if isinstance(prev, dict):
-            last_epoch = float(prev.get("epoch") or 0.0)
+            last_epoch, _ = _parse_nonneg_float(prev.get("epoch"), 0.0)
             last_rank = SEVERITY_RANK.get(str(prev.get("severity") or "info"), 0)
             if (now_epoch - last_epoch) < cooldown_seconds and rank <= last_rank:
                 should_send = False
@@ -1003,7 +1018,7 @@ def select_notifications(
 
     # Bound stored notification keys to avoid unbounded state growth.
     if len(sent_map) > 500:
-        newest = sorted(sent_map.items(), key=lambda kv: float((kv[1] or {}).get("epoch") or 0.0), reverse=True)[:500]
+        newest = sorted(sent_map.items(), key=lambda kv: kv[1]["epoch"], reverse=True)[:500]
         sent_map = dict(newest)
 
     return to_notify, {"schema_version": CORE_SCHEMA_VERSION, "sent": sent_map}

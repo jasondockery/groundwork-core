@@ -697,6 +697,68 @@ class ResourceWatchTest(unittest.TestCase):
         rep = rw.record_and_report(sample, state_dir=self.state_dir)
         self.assertEqual(rep["findings"], [])
 
+    def test_missing_swap_used_bytes_does_not_create_zero_baseline(self):
+        # 4 samples without swap_used_bytes must store null and be skipped in swap history.
+        for i in range(4):
+            sample = {
+                "timestamp": f"2026-11-06T12:{i * 5:02d}:00Z",
+                "machine": {
+                    "cpus": 10,
+                    "memory_total_bytes": int(32 * GIB),
+                    "swap_total_bytes": int(8 * GIB),
+                    "os": "linux",
+                },
+                "memory": {"available_bytes": int(16 * GIB), "pressure": "normal"},
+                "processes": [],
+                "git_locks": [],
+                "disk_paths": [],
+            }
+            rep = rw.record_and_report(sample, state_dir=self.state_dir)
+            self.assertEqual(rep["findings"], [])
+
+        baseline = json.loads(rw.baseline_path_for(self.state_dir).read_text(encoding="utf-8"))
+        self.assertTrue(all(s["swap_used_bytes"] is None for s in baseline["samples"]))
+
+        # 5th sample reports 1.3 GiB swap (16.25% of 8 GiB, below 50% threshold):
+        # must NOT falsely alert as "+1.3 GiB growth over 4 samples".
+        fifth = make_sample(
+            ts="2026-11-06T12:20:00Z",
+            mem_total_gib=32,
+            swap_total_gib=8,
+            avail_gib=16.0,
+            swap_used_gib=1.3,
+            pressure="normal",
+        )
+        rep5 = rw.record_and_report(fifth, state_dir=self.state_dir)
+        self.assertEqual(rep5["findings"], [])
+
+    def test_corrupt_notify_state_sent_entries_are_dropped_safely(self):
+        corrupt_sent: dict[str, object] = {
+            "stale_git_lock:/tmp/a/.git/index.lock": {"epoch": "abc", "severity": "warn"},
+            "non_dict_entry": "corrupt-string",
+            "none_entry": None,
+            "missing_epoch": {"severity": "warn"},
+        }
+        # Add > 500 valid entries plus non-object entries to exercise the > 500 trim path.
+        for i in range(510):
+            corrupt_sent[f"valid:{i}"] = {"epoch": float(1000 + i), "severity": "warn"}
+        corrupt_sent["list_entry"] = [1, 2, 3]
+
+        finding = rw.make_finding(
+            finding="Stale git lock",
+            evidence="age 10m",
+            severity="warn",
+            next_step="Inspect lock",
+            category="stale_git_lock",
+            key="stale_git_lock:/tmp/a/.git/index.lock",
+        )
+        selected, updated = rw.select_notifications([finding], {"sent": corrupt_sent}, 2000.0)
+        self.assertEqual(len(selected), 1)
+        self.assertLessEqual(len(updated["sent"]), 500)
+        self.assertNotIn("non_dict_entry", updated["sent"])
+        self.assertNotIn("list_entry", updated["sent"])
+        self.assertEqual(updated["sent"]["stale_git_lock:/tmp/a/.git/index.lock"]["epoch"], 2000.0)
+
     def test_baseline_counts_distinct_samples_not_process_instances(self):
         # One sample with 4 same-named worker processes must NOT satisfy MIN_BASELINE_SAMPLES (3).
         sample_one = make_sample(
