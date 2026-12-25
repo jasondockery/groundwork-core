@@ -316,6 +316,12 @@ class NeverTouchTest(Fixture):
         self.assertTrue(self.protected(self.home / "link-to-ssh/id"))
         self.assertTrue(self.protected(self.home / "safe/../.ssh"))
         self.assertTrue(self.protected(self.home / "nothing-here/../.ssh"))
+        (self.home / "dangling-to-aws").symlink_to(self.home / ".aws")
+        (self.home / "safe/rel-to-aws").symlink_to("../.aws")
+        (self.home / "loop").symlink_to(self.home / "loop")
+        self.assertTrue(self.protected(self.home / "dangling-to-aws/credentials"))
+        self.assertTrue(self.protected(self.home / "safe/rel-to-aws/credentials"))
+        self.assertTrue(self.protected(self.home / "loop/child"))
 
     def test_a_path_ending_in_a_dot_means_the_folder_it_names(self):
         for path in (".", "..", "~/.", "~/..", "/.", "/..", "~/safe/..", "~/safe/../.", f"{self.home}/safe/..",
@@ -1761,14 +1767,27 @@ class BoundedTest(Fixture):
             pids = self.state / "hang.pids"
             pids.unlink(missing_ok=True)
             self.log.write_text("")
-            process = subprocess.Popen([str(SCRIPT), "run", "--steps", str(self.steps)], env=self.env,
-                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            deadline = time.monotonic() + 20
-            while not pids.exists():
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.05)
-            process.send_signal(signum)
-            stdout, stderr = process.communicate(timeout=30)
+            # Non-interactive shells cannot trap a signal inherited as SIG_IGN.
+            process = subprocess.Popen(
+                [str(SCRIPT), "run", "--steps", str(self.steps)],
+                env=self.env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                preexec_fn=lambda s=signum: signal.signal(s, signal.SIG_DFL),
+            )
+            try:
+                deadline = time.monotonic() + 20
+                while not pids.exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+                process.send_signal(signum)
+                stdout, stderr = process.communicate(timeout=30)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate(timeout=5)
             self.assertEqual(process.returncode, status, stdout + stderr)
             self.assertIn("interrupted", stderr)
             self.assertFalse([c for c in self.commands() if "cache clean" in c])

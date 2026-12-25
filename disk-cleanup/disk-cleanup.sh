@@ -120,17 +120,18 @@ dc_canonicalize() {
   dc_expand_home "$1"
   path="$dc_expanded"
   while [[ "$path" != "/" && "$path" == */ ]]; do path="${path%/}"; done
-  while [[ -L "$path" ]]; do
-    hops=$((hops + 1))
-    [[ "$hops" -le 32 ]] || return 1
-    link="$(readlink -- "$path")" || return 1
-    case "$link" in
-      /*) path="$link" ;;
-      *) path="${path%/*}/$link" ;;
-    esac
-    while [[ "$path" != "/" && "$path" == */ ]]; do path="${path%/}"; done
-  done
-  while [[ ! -e "$path" && ! -L "$path" ]]; do
+  while :; do
+    while [[ -L "$path" ]]; do
+      hops=$((hops + 1))
+      [[ "$hops" -le 32 ]] || return 1
+      link="$(readlink -- "$path")" || return 1
+      case "$link" in
+        /*) path="$link" ;;
+        *) path="${path%/*}/$link" ;;
+      esac
+      while [[ "$path" != "/" && "$path" == */ ]]; do path="${path%/}"; done
+    done
+    [[ -e "$path" || "$path" == "/" ]] && break
     name="${path##*/}"
     parent="${path%/*}"
     [[ -n "$parent" ]] || parent="/"
@@ -142,7 +143,7 @@ dc_canonicalize() {
     */../* | */./*) return 1 ;;
   esac
   # A last name of . or .. is not a name to keep: it means another folder entirely.
-  if [[ -d "$path" && (-L "$path" || "${path##*/}" == . || "${path##*/}" == ..) ]]; then
+  if [[ -d "$path" && ("${path##*/}" == . || "${path##*/}" == ..) ]]; then
     path="$(cd -P -- "$path" 2>/dev/null && pwd -P)" || return 1
   elif [[ "$path" != "/" ]]; then
     # Resolve the parent without entering the path itself, because macOS can ask for
