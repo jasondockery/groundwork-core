@@ -334,6 +334,26 @@ class NeverTouchTest(Fixture):
             result = self.run_script("check-command", "--", "npm", "cache", "clean", "--force", *operand)
             self.assertEqual(result.returncode, 1, operand)
 
+    def test_repeated_slashes_and_trailing_slash_home_cannot_bypass_checks(self):
+        (self.home / "link-double-slash").symlink_to(f"{self.home}//.aws")
+        for path in (
+            f"{self.home}//.aws",
+            f"{self.home}///code///app",
+            "~/.config//gh",
+            f"{self.home}/x/docker//volumes/db",
+            f"{self.home}/x/pnpm//store/v10",
+            "~/safe///../.ssh",
+            f"{self.home}/link-double-slash/credentials",
+        ):
+            self.assertTrue(self.protected(path), path)
+        for trailing_home in (f"{self.home}/", f"{self.home}///"):
+            env = {"HOME": trailing_home}
+            for path in ("~/.aws", f"{self.home}/.aws", "~/.ssh/id", "~", trailing_home):
+                result = self.run_script("check-path", path, env=env)
+                self.assertEqual(result.returncode, 1, (trailing_home, path))
+            result = self.run_script("check-path", f"{self.home}/safe", env=env)
+            self.assertEqual(result.returncode, 0, (trailing_home, "safe"))
+
     def test_ordinary_paths_pass(self):
         for path in (self.home / "safe", self.home / "safe/x", self.home / ".npm", self.home / ".Trash/x", self.tmp):
             self.assertFalse(self.protected(path), path)
@@ -370,12 +390,23 @@ class NeverTouchTest(Fixture):
         (self.home / ".config/gh").mkdir(parents=True)
         (self.home / "code").mkdir()
         (self.home / "code/app").mkdir()
+        home_upper = str(self.home.parent / self.home.name.upper())
+        parent_upper = str(self.root.parent / self.root.name.upper())
         for path in ("~/.SSH", "~/.SSH/id", "~/.Ssh/new", "~/CODE", "~/Code/app", "~/Code/new-file",
-                     "~/.CONFIG/GH", "~/.Config", "~/.CONFIG/GH/hosts.yml"):
+                     "~/.CONFIG/GH", "~/.Config", "~/.CONFIG/GH/hosts.yml",
+                     home_upper, parent_upper):
             self.assertTrue(self.protected(path), path)
         self.assertFalse(self.protected("~/.CONFIG/other"))
-        result = self.run_script("check-command", "--", "npm", "cache", "clean", "--force", "--cache", "~/.SSH")
-        self.assertEqual(result.returncode, 1)
+        # Differently-cased home and parent are still protected even when no listed entry exists yet.
+        empty_root = self.root / "emptycase"
+        empty_home = empty_root / "home"
+        empty_home.mkdir(parents=True)
+        for path in (str(empty_root / "HOME"), str(self.root / "EMPTYCASE")):
+            result = self.run_script("check-path", path, env={"HOME": str(empty_home)})
+            self.assertEqual(result.returncode, 1, path)
+        for operand in ("~/.SSH", home_upper, parent_upper):
+            result = self.run_script("check-command", "--", "npm", "cache", "clean", "--force", "--cache", operand)
+            self.assertEqual(result.returncode, 1, operand)
 
     def test_a_folder_holding_home_is_protected(self):
         self.assertTrue(self.protected(self.root))
@@ -1266,11 +1297,19 @@ class TrashTest(Fixture):
         self.assertTrue((deep / "only-copy.txt").exists())
         self.assertIn("Kept: Archive", output)
 
+    def test_a_trashed_checkout_with_uppercase_git_dir_stays(self):
+        (self.home / ".Trash/upper-repo/.GIT").mkdir(parents=True)
+        code, output = self.empty_trash()
+        self.assertEqual(code, 0, output)
+        self.assertTrue((self.home / ".Trash/upper-repo/.GIT").exists())
+        self.assertFalse((self.home / ".Trash/old-report.pdf").exists())
+        self.assertIn("Kept: upper-repo", output)
+
     def test_a_folder_that_cannot_be_fully_searched_stays(self):
         self.fill(self.home / ".Trash/Sealed/file", 4)
         real = shutil.which("find", path="/bin:/usr/bin")
         self.write_tool("find", (
-            '#!/bin/bash\nfor a in "$@"; do [[ "$a" != -name || "$*" != *Sealed* ]] || { echo denied >&2; exit 1; }; done\n'
+            '#!/bin/bash\nfor a in "$@"; do [[ "$a" != -iname || "$*" != *Sealed* ]] || { echo denied >&2; exit 1; }; done\n'
             f'exec {real} "$@"\n'
         ))
         code, output = self.empty_trash()

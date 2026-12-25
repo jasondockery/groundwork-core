@@ -364,7 +364,7 @@ dc_plan_trash() {
 dc_trash_item_holds_checkout() { # item
   local found status=0
   [[ ! -L "$1" && -d "$1" ]] || return 1
-  found="$(find "$1" -name .git -print 2>/dev/null)" || status=$?
+  found="$(find "$1" -iname .git -print 2>/dev/null)" || status=$?
   [[ "$status" -ne 0 || -n "$found" ]]
 }
 

@@ -113,13 +113,20 @@ dc_expand_home() { # path; sets dc_expanded
   esac
 }
 
+dc_normalize_slashes() { # path; sets dc_normalized
+  local path="$1"
+  while [[ "$path" == *//* ]]; do path="${path//\/\///}"; done
+  while [[ "$path" != "/" && "$path" == */ ]]; do path="${path%/}"; done
+  dc_normalized="$path"
+}
+
 # Sets dc_canonical to the path with every symlink resolved, keeping the part
 # that does not exist yet as written. Returns 1 when it cannot be resolved.
 dc_canonicalize() {
   local path remainder="" parent name link hops=0
   dc_expand_home "$1"
-  path="$dc_expanded"
-  while [[ "$path" != "/" && "$path" == */ ]]; do path="${path%/}"; done
+  dc_normalize_slashes "$dc_expanded"
+  path="$dc_normalized"
   while :; do
     while [[ -L "$path" ]]; do
       hops=$((hops + 1))
@@ -129,7 +136,8 @@ dc_canonicalize() {
         /*) path="$link" ;;
         *) path="${path%/*}/$link" ;;
       esac
-      while [[ "$path" != "/" && "$path" == */ ]]; do path="${path%/}"; done
+      dc_normalize_slashes "$path"
+      path="$dc_normalized"
     done
     [[ -e "$path" || "$path" == "/" ]] && break
     name="${path##*/}"
@@ -184,6 +192,18 @@ dc_path_protected() {
     DC_PROTECT_REASON="it is the whole disk or home folder"
     return 0
   fi
+  # On a case-insensitive volume, the home folder or a parent spelled with different
+  # capitals is still the same directory.
+  if [[ -e "$home_canonical" && -e "$canonical" ]]; then
+    dir="$home_canonical"
+    while [[ -n "$dir" && "$dir" != "/" ]]; do
+      if [[ "$dir" -ef "$canonical" ]]; then
+        DC_PROTECT_REASON="it is the whole disk or home folder"
+        return 0
+      fi
+      dir="${dir%/*}"
+    done
+  fi
   if ! dc_never_touch_readable; then
     DC_PROTECT_REASON="the never-touch list could not be read"
     return 0
@@ -219,7 +239,7 @@ dc_path_protected() {
         dir="${dir%/*}"
       done
       dir="$entry_path"
-      while [[ -n "$dir" && "$dir" != "/" && "$dir" != "$home_canonical" ]]; do
+      while [[ -n "$dir" && "$dir" != "/" ]]; do
         if [[ "$dir" -ef "$canonical" ]]; then
           DC_PROTECT_REASON="it contains $entry, which is on the never-touch list ($why)"
           return 0
@@ -266,6 +286,9 @@ dc_path_protected() {
   # generation is a v<major> folder holding files/, wherever it was configured.
   dir="$canonical"
   while [[ "$dir" != "/" && "$dir" != "$home_canonical" && -n "$dir" ]]; do
+    if [[ -e "$home_canonical" && "$dir" -ef "$home_canonical" ]]; then
+      break
+    fi
     if [[ -e "$dir/.git" ]]; then
       DC_PROTECT_REASON="it is inside the repo checkout at $dir"
       return 0
