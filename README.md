@@ -36,6 +36,7 @@ Review the diff, then commit the new submodule pointer. Edit the shared pages he
   `.compass/check-projection.mjs`) and this repo's own documentation skills
 - `skel/`, project scaffolds
 - [`docs/ai-tools-and-remote-access.md`](docs/ai-tools-and-remote-access.md), shared T3 Code, Herdr, and Tailscale guidance
+- [`docs/rex.md`](docs/rex.md), shared Rex terminal multiplexer guidance, `~/.config/rex/init.lua` config contract, and per-OS install conventions
 - [`docs/local-models.md`](docs/local-models.md), shared evaluation and privacy guidance for optional local models
 - [`docs/tailscale.md`](docs/tailscale.md), the common tailnet security and connection guide referenced by each environment
 - [`docs/syncthing.md`](docs/syncthing.md), the shared-folder default (Syncthing over the tailnet, `~/Shared`, FreeTube's database files, an opt-in Obsidian vault) and [`docs/decisions/syncthing-shared-folders.md`](docs/decisions/syncthing-shared-folders.md), the decision record
