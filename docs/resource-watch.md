@@ -78,8 +78,10 @@ All three files are written atomically inside the state directory.
 
 To stay cheap when run every few minutes:
 
-- Each sample is capped at 200 processes (keeping the highest CPU-share and RSS
-  processes if a collector sends more), 100 git locks, and 64 disk paths.
+- Each sample is filtered against any excluded work-repo roots first, then
+  capped at 200 processes (preserving finished/orphaned lane processes plus the
+  union of highest CPU-share and highest RSS processes), 100 git locks, and 64
+  disk paths. Excluded roots are also kept out of `baseline.json`.
 - Evaluation enforces a wall-clock time budget (default 5 seconds).
 - External hooks (work-repo doctor and platform notifier) run with bounded
   timeouts (default 3 seconds).
@@ -121,13 +123,17 @@ For repos and processes not covered by a work-repo doctor, core flags:
 
 - **Groundwork doctor report:** run `resource_watch.py report` (text or
   `--format json`) to display `latest-report.json`.
-- **Notifications:** `record` selects findings at or above the notification
-  bar (default `warn`) and suppresses repeats within the cooldown window
-  (default 30 minutes) unless severity escalates (for example `warn` to `high`).
-  When an environment repo passes `--notify-cmd`, core pipes the selected
-  findings JSON to that command on stdin with a bounded timeout. If the
-  notifier command is missing or fails, core records a note and leaves the
-  report intact.
+- **Notifications:** when an environment repo passes `--notify-cmd` (as a
+  single shell-quoted command string, parsed via `shlex.split`, for example
+  `--notify-cmd "my-notifier --urgency normal"`), `record` selects findings at
+  or above the notification bar (default `warn`) and suppresses repeats within
+  the cooldown window (default 30 minutes) unless severity escalates (for
+  example `warn` to `high`). Core pipes the selected findings JSON to that
+  command on stdin with a bounded timeout, records cooldown state only after a
+  successful dispatch, and counts only actual sends in `notified_count`. If no
+  notifier is configured or the notifier command is missing or fails, cooldown
+  state is not updated, `notified_count` stays `0`, and core records a note
+  while leaving the report intact.
 
 ## Contract with a work-repo machine doctor
 
@@ -144,17 +150,19 @@ When such a checkout is present:
   Windows) and add their own OS-layer findings alongside.
 - Both report in the same finding format above, and neither acts automatically
   on the other's findings.
-- Groundwork has no dependency on that repo. If the command is missing, fails,
-  times out, or returns unreadable output, Groundwork carries on with its own
-  collectors and notes it once.
+- Groundwork has no dependency on that repo. Pass the doctor command to
+  `record` as a single shell-quoted string, for example
+  `--work-repo-doctor-cmd "./tools/agent doctor --machine --json"`. If the
+  command is missing, fails, times out, or returns unreadable output,
+  Groundwork carries on with its own collectors and notes it once per run.
 
 ### Schema status
 
 The work-repo doctor JSON schema is pending publication in `groundwork-core#62`.
 Until that schema is published and pinned by a schema version field with a
 fixture, `resource_watch.py` does not assume any fields from the doctor's JSON:
-it runs the cleanly degrading hook, notes the status once, and carries on with
-Groundwork's own collectors.
+it runs the cleanly degrading hook, notes the status once per run, and carries
+on with Groundwork's own collectors.
 
 ## Core boundary
 

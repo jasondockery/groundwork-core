@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -344,7 +345,8 @@ class ResourceWatchTest(unittest.TestCase):
         self.assertEqual(res_unpub.findings, [])
         self.assertEqual(res_unpub.excluded_roots, [])
 
-        # End-to-end: core still runs its own collectors and notes the degradation once.
+        # End-to-end: core still runs its own collectors and notes the degradation once per run
+        # (in notes only, not duplicated as an info finding).
         sample = make_sample(
             git_locks=[{"path": "/tmp/other/.git/index.lock", "age_seconds": 600, "has_live_holder": False}]
         )
@@ -357,9 +359,10 @@ class ResourceWatchTest(unittest.TestCase):
         self.assertEqual(len(rep["notes"]), 1)
         doctor_findings = [f for f in rep["findings"] if f["category"] == "work_repo_doctor"]
         lock_findings = [f for f in rep["findings"] if f["category"] == "stale_git_lock"]
-        self.assertEqual(len(doctor_findings), 1)
-        self.assertEqual(doctor_findings[0]["severity"], "info")
+        self.assertEqual(len(doctor_findings), 0)
         self.assertEqual(len(lock_findings), 1)
+        rendered = rw.format_report_text(rep)
+        self.assertEqual(rendered.count(rep["notes"][0]), 1)
 
     def test_bounded_history_and_sample_caps(self):
         # History stays capped at MAX_HISTORY_SAMPLES.
@@ -442,6 +445,281 @@ class ResourceWatchTest(unittest.TestCase):
         self.assertIn("observe and advise only", r_rep.stdout)
         self.assertIn("Next step:", r_rep.stdout)
 
+    def test_hostile_paths_are_shlex_quoted_in_next_steps(self):
+        hostile_lock = "/tmp/repo $(id) `uname` 'q'/.git/index.lock"
+        hostile_disk = "/tmp/worktrees $(touch pwned) `id`"
+        sample = make_sample(
+            git_locks=[{"path": hostile_lock, "age_seconds": 600, "has_live_holder": False}],
+            disk_paths=[
+                {
+                    "path": hostile_disk,
+                    "kind": "worktree_root",
+                    "used_bytes": int(100 * GIB),
+                    "fs_total_bytes": int(200 * GIB),
+                    "fs_used_bytes": int(190 * GIB),
+                }
+            ],
+        )
+        rep = rw.record_and_report(sample, state_dir=self.state_dir)
+        by_cat = {f["category"]: f for f in rep["findings"]}
+        self.assertIn(shlex.quote(hostile_lock), by_cat["stale_git_lock"]["next_step"])
+        self.assertNotIn(f'"{hostile_lock}"', by_cat["stale_git_lock"]["next_step"])
+        self.assertIn(shlex.quote(hostile_disk), by_cat["disk_usage"]["next_step"])
+        self.assertNotIn(f'"{hostile_disk}"', by_cat["disk_usage"]["next_step"])
+
+    def test_notify_state_only_recorded_after_successful_dispatch(self):
+        sample = make_sample(
+            ts="2026-11-06T12:00:00Z",
+            git_locks=[{"path": "/tmp/a/.git/index.lock", "age_seconds": 300, "has_live_holder": False}],
+        )
+        # 1. No notify_cmd -> notified_count is 0 and cooldown state stays empty.
+        rep_none = rw.record_and_report(sample, state_dir=self.state_dir)
+        self.assertEqual(rep_none["notified_count"], 0)
+        ns_none = json.loads(rw.notify_state_path_for(self.state_dir).read_text(encoding="utf-8"))
+        self.assertEqual(ns_none["sent"], {})
+
+        # 2. Failing notify_cmd -> notified_count is 0 and cooldown state is NOT recorded.
+        rep_fail = rw.record_and_report(
+            sample,
+            state_dir=self.state_dir,
+            notify_cmd=[sys.executable, "-c", "import sys; sys.exit(1)"],
+            cooldown_seconds=1800,
+        )
+        self.assertEqual(rep_fail["notified_count"], 0)
+        self.assertTrue(any("exited with status 1" in n for n in rep_fail["notes"]))
+        ns_fail = json.loads(rw.notify_state_path_for(self.state_dir).read_text(encoding="utf-8"))
+        self.assertEqual(ns_fail["sent"], {})
+
+        # 3. Working notify_cmd immediately after still sends the alert.
+        capture_file = self.home / "notified-after-retry.json"
+        hook_script = self.home / "notify_ok.py"
+        hook_script.write_text(
+            "import sys, pathlib\n"
+            f"pathlib.Path({str(capture_file)!r}).write_text(sys.stdin.read(), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        rep_ok = rw.record_and_report(
+            sample,
+            state_dir=self.state_dir,
+            notify_cmd=[sys.executable, str(hook_script)],
+            cooldown_seconds=1800,
+        )
+        self.assertEqual(rep_ok["notified_count"], 1)
+        self.assertTrue(capture_file.exists())
+
+    def test_cli_hook_commands_accept_embedded_flags(self):
+        fake_doctor = self.home / "fake_doctor.py"
+        fake_doctor.write_text(
+            "import json, sys\n"
+            "assert '--machine' in sys.argv and '--json' in sys.argv\n"
+            "print(json.dumps({'ok': True}))\n",
+            encoding="utf-8",
+        )
+        capture_file = self.home / "cli_notified.json"
+        fake_notify = self.home / "fake_notify.py"
+        fake_notify.write_text(
+            "import sys, pathlib\n"
+            "assert '--urgency' in sys.argv and 'normal' in sys.argv\n"
+            f"pathlib.Path({str(capture_file)!r}).write_text(sys.stdin.read(), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        sample = make_sample(
+            git_locks=[{"path": "/tmp/r/.git/index.lock", "age_seconds": 600, "has_live_holder": False}]
+        )
+        doctor_cmd_str = f"{shlex.quote(sys.executable)} {shlex.quote(str(fake_doctor))} doctor --machine --json"
+        notify_cmd_str = f"{shlex.quote(sys.executable)} {shlex.quote(str(fake_notify))} --urgency normal"
+        r = self.run_cli(
+            "record",
+            "--sample",
+            "-",
+            "--format",
+            "json",
+            "--work-repo-doctor-cmd",
+            doctor_cmd_str,
+            "--notify-cmd",
+            notify_cmd_str,
+            stdin_text=json.dumps(sample),
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = json.loads(r.stdout)
+        self.assertEqual(data["work_repo_doctor"]["status"], "schema_unpublished")
+        self.assertEqual(data["notified_count"], 1)
+        self.assertTrue(capture_file.exists())
+
+        # Unbalanced quotes return exit code 2 cleanly.
+        r_bad = self.run_cli(
+            "record",
+            "--sample",
+            "-",
+            "--work-repo-doctor-cmd",
+            "'unclosed",
+            stdin_text=json.dumps(sample),
+        )
+        self.assertEqual(r_bad.returncode, 2)
+
+    def test_non_utf8_hook_output_degrades_cleanly(self):
+        res = rw.run_work_repo_doctor_hook(
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'\\xff\\xfe\\x00bad')"]
+        )
+        self.assertEqual(res.status, "invalid_json")
+        self.assertIsNotNone(res.note)
+
+        # End-to-end record does not crash on non-UTF-8 doctor output.
+        rep = rw.record_and_report(
+            make_sample(),
+            state_dir=self.state_dir,
+            work_repo_doctor_cmd=[sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'\\xff\\xfe\\x00')"],
+        )
+        self.assertEqual(rep["work_repo_doctor"]["status"], "invalid_json")
+
+    def test_malformed_collector_fields_and_corrupt_state_shapes(self):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        rw.baseline_path_for(self.state_dir).write_text(json.dumps({"samples": "not-a-list"}), encoding="utf-8")
+        rw.notify_state_path_for(self.state_dir).write_text(json.dumps({"sent": ["not-a-dict"]}), encoding="utf-8")
+
+        bad_sample = {
+            "timestamp": "2026-11-06T12:00:00Z",
+            "machine": {"cpus": "ten", "memory_total_bytes": int(32 * GIB), "swap_total_bytes": int(8 * GIB)},
+            "memory": {"available_bytes": int(16 * GIB), "swap_used_bytes": 0, "pressure": "normal"},
+            "processes": [
+                {"pid": 1, "name": "broken", "cpu_seconds": "abc", "elapsed_seconds": 100, "rss_bytes": 1000},
+                {"pid": 2, "name": "ok", "cpu_seconds": 5.0, "elapsed_seconds": 100.0, "rss_bytes": 1000},
+            ],
+            "git_locks": [
+                {"path": "/tmp/bad.lock", "age_seconds": "old", "has_live_holder": False},
+                {"path": "/tmp/good.lock", "age_seconds": 600, "has_live_holder": False},
+            ],
+            "disk_paths": [
+                {"path": "/tmp/bad", "used_bytes": "lots", "fs_total_bytes": 100, "fs_used_bytes": 95},
+            ],
+        }
+        rep = rw.record_and_report(bad_sample, state_dir=self.state_dir)
+        self.assertEqual(rep["machine"]["cpus"], 1)
+        self.assertTrue(any("not a list" in n for n in rep["notes"]))
+        self.assertTrue(any("not an object" in n for n in rep["notes"]))
+        self.assertTrue(any("machine.cpus" in n for n in rep["notes"]))
+        self.assertTrue(any("malformed process" in n for n in rep["notes"]))
+        self.assertTrue(any("malformed git lock" in n for n in rep["notes"]))
+        self.assertTrue(any("malformed disk path" in n for n in rep["notes"]))
+        # Valid lock was still evaluated.
+        self.assertTrue(any("good.lock" in f["finding"] for f in rep["findings"]))
+
+        # Direct call to select_notifications with corrupt sent shape also does not raise.
+        selected, new_state = rw.select_notifications(rep["findings"], {"sent": ["bad"]}, 1000.0)
+        self.assertEqual(len(selected), 1)
+        self.assertIsInstance(new_state["sent"], dict)
+
+    def test_bound_sample_filters_excluded_first_and_keeps_leakers_and_leftovers(self):
+        work_root = str(self.home / "work-repo")
+        # 50 excluded high-CPU work-repo procs + 220 busy CPU procs + 1 low-CPU 10GiB leaker + 1 leftover lane proc.
+        procs = [
+            {
+                "pid": 1000 + i,
+                "name": f"work-{i}",
+                "cpu_seconds": 9999.0,
+                "elapsed_seconds": 100.0,
+                "rss_bytes": int(2 * GIB),
+                "cwd": f"{work_root}/lane-{i}",
+            }
+            for i in range(50)
+        ]
+        procs.extend(
+            {
+                "pid": 2000 + i,
+                "name": f"cpu-hog-{i}",
+                "cpu_seconds": 500.0,
+                "elapsed_seconds": 100.0,
+                "rss_bytes": int(0.05 * GIB),
+                "cwd": str(self.home / "other"),
+            }
+            for i in range(rw.MAX_PROCESSES_PER_SAMPLE + 20)
+        )
+        procs.append(
+            {
+                "pid": 9001,
+                "name": "quiet-leaker",
+                "cpu_seconds": 0.1,
+                "elapsed_seconds": 1000.0,
+                "rss_bytes": int(10 * GIB),
+                "cwd": str(self.home / "other"),
+            }
+        )
+        procs.append(
+            {
+                "pid": 9002,
+                "name": "leftover-vitest",
+                "cpu_seconds": 0.1,
+                "elapsed_seconds": 1000.0,
+                "rss_bytes": int(0.01 * GIB),
+                "category": "test_runner",
+                "lane_state": "finished",
+                "cwd": str(self.home / "other"),
+            }
+        )
+
+        sample = make_sample(
+            processes=procs,
+            disk_paths=[
+                {
+                    "path": work_root,
+                    "kind": "worktree_root",
+                    "used_bytes": int(50 * GIB),
+                    "fs_total_bytes": int(500 * GIB),
+                    "fs_used_bytes": int(200 * GIB),
+                }
+            ],
+        )
+        rep = rw.record_and_report(sample, state_dir=self.state_dir, excluded_roots=[work_root])
+        self.assertTrue(any("leftover-vitest" in f["finding"] for f in rep["findings"]))
+
+        # Verify baseline.json excluded work-repo procs and disk paths, and kept quiet-leaker.
+        baseline = json.loads(rw.baseline_path_for(self.state_dir).read_text(encoding="utf-8"))
+        saved_names = {p["name"] for p in baseline["samples"][0]["processes"]}
+        self.assertIn("quiet-leaker", saved_names)
+        self.assertIn("leftover-vitest", saved_names)
+        self.assertFalse(any(n.startswith("work-") for n in saved_names))
+        self.assertEqual(baseline["samples"][0]["disk_paths"], [])
+
+    def test_missing_available_bytes_does_not_false_alert(self):
+        sample = {
+            "timestamp": "2026-11-06T12:00:00Z",
+            "machine": {
+                "cpus": 10,
+                "memory_total_bytes": int(32 * GIB),
+                "swap_total_bytes": int(8 * GIB),
+                "os": "linux",
+            },
+            "memory": {"swap_used_bytes": 0, "pressure": "normal"},
+            "processes": [],
+            "git_locks": [],
+            "disk_paths": [],
+        }
+        rep = rw.record_and_report(sample, state_dir=self.state_dir)
+        self.assertEqual(rep["findings"], [])
+
+    def test_baseline_counts_distinct_samples_not_process_instances(self):
+        # One sample with 4 same-named worker processes must NOT satisfy MIN_BASELINE_SAMPLES (3).
+        sample_one = make_sample(
+            ts="2026-11-06T12:00:00Z",
+            cpus=10,
+            processes=[
+                {"pid": 10 + i, "name": "dup-worker", "cpu_seconds": 10.0, "elapsed_seconds": 1000.0, "rss_bytes": int(0.2 * GIB)}
+                for i in range(4)
+            ],
+        )
+        rw.record_and_report(sample_one, state_dir=self.state_dir)
+
+        # Second sample spikes to 20% CPU (below single-sample 50% outlier bar): should NOT fire drift yet.
+        sample_two = make_sample(
+            ts="2026-11-06T12:05:00Z",
+            cpus=10,
+            processes=[
+                {"pid": 10, "name": "dup-worker", "cpu_seconds": 2000.0, "elapsed_seconds": 1000.0, "rss_bytes": int(0.2 * GIB)}
+            ],
+        )
+        rep = rw.record_and_report(sample_two, state_dir=self.state_dir)
+        self.assertEqual([f for f in rep["findings"] if f["category"] == "process_cpu_drift"], [])
+
     def test_docs_and_index_links(self):
         doc = DOC_PATH.read_text(encoding="utf-8")
         for phrase in (
@@ -452,6 +730,7 @@ class ResourceWatchTest(unittest.TestCase):
             "`severity`",
             "`next_step`",
             "pending publication",
+            "once per run",
         ):
             self.assertIn(phrase, doc)
         self.assertIn("resource-watch.md", (ROOT / "docs" / "README.md").read_text(encoding="utf-8"))

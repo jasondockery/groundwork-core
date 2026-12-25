@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import shlex
 import statistics
 import subprocess
 import sys
@@ -111,7 +113,7 @@ def _load_json_dict(path: Path) -> tuple[dict[str, Any] | None, str | None]:
 
 
 def _parse_timestamp_epoch(raw: Any) -> float:
-    if isinstance(raw, (int, float)):
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
         return float(raw)
     if isinstance(raw, str) and raw.strip():
         text = raw.strip()
@@ -125,6 +127,34 @@ def _parse_timestamp_epoch(raw: Any) -> float:
         except ValueError:
             pass
     return time.time()
+
+
+def _parse_nonneg_float(raw: Any, default: float = 0.0) -> tuple[float, bool]:
+    if raw is None:
+        return default, True
+    if isinstance(raw, bool):
+        return default, False
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default, False
+    if not math.isfinite(val):
+        return default, False
+    return max(val, 0.0), True
+
+
+def _parse_nonneg_int(raw: Any, default: int = 0) -> tuple[int, bool]:
+    if raw is None:
+        return default, True
+    if isinstance(raw, bool):
+        return default, False
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default, False
+    if not math.isfinite(val):
+        return default, False
+    return max(int(val), 0), True
 
 
 def _format_bytes(num_bytes: float) -> str:
@@ -238,6 +268,8 @@ def run_work_repo_doctor_hook(
             cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=max(0.1, float(timeout_seconds)),
             check=False,
         )
@@ -257,6 +289,13 @@ def run_work_repo_doctor_hook(
                 f"Work-repo doctor timed out after {timeout_seconds:.1f}s; "
                 "continuing with groundwork-core collectors."
             ),
+        )
+    except UnicodeDecodeError:
+        return WorkRepoDoctorResult(
+            status="invalid_json",
+            findings=[],
+            excluded_roots=[],
+            note="Work-repo doctor output could not be decoded as UTF-8; continuing with groundwork-core collectors.",
         )
 
     if proc.returncode != 0:
@@ -308,41 +347,111 @@ def run_work_repo_doctor_hook(
     )
 
 
-def _bound_sample(sample: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-    """Enforce per-sample caps so ingestion stays bounded in CPU and memory."""
+def _bound_sample(
+    sample: dict[str, Any],
+    *,
+    excluded_roots: list[str] | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Filter excluded roots and enforce per-sample caps for bounded CPU/memory."""
     notes: list[str] = []
     bounded = dict(sample)
+    excluded = [r for r in (excluded_roots or []) if isinstance(r, str) and r.strip()]
 
-    processes = sample.get("processes") or []
-    if not isinstance(processes, list):
-        processes = []
+    raw_processes = sample.get("processes") or []
+    if not isinstance(raw_processes, list):
+        raw_processes = []
+    processes = [
+        p
+        for p in raw_processes
+        if not (
+            isinstance(p, dict)
+            and isinstance(p.get("cwd") or p.get("worktree_root"), str)
+            and _is_under_any_root(p.get("cwd") or p.get("worktree_root"), excluded)
+        )
+    ]
     if len(processes) > MAX_PROCESSES_PER_SAMPLE:
-        def _proc_rank(p: Any) -> tuple[float, float]:
+        def _cpu_key(idx: int) -> float:
+            p = processes[idx]
             if not isinstance(p, dict):
-                return (0.0, 0.0)
-            elapsed = max(float(p.get("elapsed_seconds") or 1.0), 1.0)
-            cpu = max(float(p.get("cpu_seconds") or 0.0), 0.0)
-            rss = max(float(p.get("rss_bytes") or 0.0), 0.0)
-            return (cpu / elapsed, rss)
+                return 0.0
+            elapsed_val, _ = _parse_nonneg_float(p.get("elapsed_seconds"), 1.0)
+            cpu, _ = _parse_nonneg_float(p.get("cpu_seconds"), 0.0)
+            return cpu / max(elapsed_val, 1.0)
 
-        processes = sorted(processes, key=_proc_rank, reverse=True)[:MAX_PROCESSES_PER_SAMPLE]
+        def _rss_key(idx: int) -> float:
+            p = processes[idx]
+            if not isinstance(p, dict):
+                return 0.0
+            rss, _ = _parse_nonneg_float(p.get("rss_bytes"), 0.0)
+            return rss
+
+        selected: list[int] = []
+        seen: set[int] = set()
+
+        # 1. Keep finished/orphaned lane processes first.
+        for idx, p in enumerate(processes):
+            if isinstance(p, dict) and p.get("lane_state") in ("finished", "orphaned"):
+                selected.append(idx)
+                seen.add(idx)
+                if len(selected) >= MAX_PROCESSES_PER_SAMPLE:
+                    break
+
+        # 2. Fill remaining slots with interleaved top CPU-share and top RSS.
+        if len(selected) < MAX_PROCESSES_PER_SAMPLE:
+            by_cpu = sorted(range(len(processes)), key=_cpu_key, reverse=True)
+            by_rss = sorted(range(len(processes)), key=_rss_key, reverse=True)
+            i_cpu = 0
+            i_rss = 0
+            while len(selected) < MAX_PROCESSES_PER_SAMPLE and (i_cpu < len(by_cpu) or i_rss < len(by_rss)):
+                while i_cpu < len(by_cpu) and by_cpu[i_cpu] in seen:
+                    i_cpu += 1
+                if i_cpu < len(by_cpu) and len(selected) < MAX_PROCESSES_PER_SAMPLE:
+                    selected.append(by_cpu[i_cpu])
+                    seen.add(by_cpu[i_cpu])
+                    i_cpu += 1
+                while i_rss < len(by_rss) and by_rss[i_rss] in seen:
+                    i_rss += 1
+                if i_rss < len(by_rss) and len(selected) < MAX_PROCESSES_PER_SAMPLE:
+                    selected.append(by_rss[i_rss])
+                    seen.add(by_rss[i_rss])
+                    i_rss += 1
+
+        processes = [processes[idx] for idx in selected]
         notes.append(
             f"Sample process list exceeded cap ({MAX_PROCESSES_PER_SAMPLE}); "
-            "kept top processes by CPU share and RSS."
+            "kept leftover lane processes plus top processes by CPU share and RSS."
         )
     bounded["processes"] = processes
 
-    locks = sample.get("git_locks") or []
-    if not isinstance(locks, list):
-        locks = []
+    raw_locks = sample.get("git_locks") or []
+    if not isinstance(raw_locks, list):
+        raw_locks = []
+    locks = [
+        lk
+        for lk in raw_locks
+        if not (
+            isinstance(lk, dict)
+            and isinstance(lk.get("path"), str)
+            and _is_under_any_root(lk.get("path"), excluded)
+        )
+    ]
     if len(locks) > MAX_LOCKS_PER_SAMPLE:
         locks = locks[:MAX_LOCKS_PER_SAMPLE]
         notes.append(f"Sample git lock list exceeded cap ({MAX_LOCKS_PER_SAMPLE}); truncated.")
     bounded["git_locks"] = locks
 
-    disks = sample.get("disk_paths") or []
-    if not isinstance(disks, list):
-        disks = []
+    raw_disks = sample.get("disk_paths") or []
+    if not isinstance(raw_disks, list):
+        raw_disks = []
+    disks = [
+        dk
+        for dk in raw_disks
+        if not (
+            isinstance(dk, dict)
+            and isinstance(dk.get("path"), str)
+            and _is_under_any_root(dk.get("path"), excluded)
+        )
+    ]
     if len(disks) > MAX_DISK_PATHS_PER_SAMPLE:
         disks = disks[:MAX_DISK_PATHS_PER_SAMPLE]
         notes.append(f"Sample disk path list exceeded cap ({MAX_DISK_PATHS_PER_SAMPLE}); truncated.")
@@ -351,27 +460,43 @@ def _bound_sample(sample: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     return bounded, notes
 
 
-def _compact_sample_for_history(sample: dict[str, Any], epoch: float) -> dict[str, Any]:
+def _compact_sample_for_history(
+    sample: dict[str, Any],
+    epoch: float,
+    *,
+    excluded_roots: list[str] | None = None,
+) -> dict[str, Any]:
     """Keep only the fields needed for rolling baseline and trend calculations."""
-    machine = sample.get("machine") or {}
-    cpus = max(int(machine.get("cpus") or 1), 1)
-    mem_total = max(int(machine.get("memory_total_bytes") or 0), 0)
-    swap_total = max(int(machine.get("swap_total_bytes") or 0), 0)
-    memory = sample.get("memory") or {}
+    excluded = [r for r in (excluded_roots or []) if isinstance(r, str) and r.strip()]
+    machine = sample.get("machine") if isinstance(sample.get("machine"), dict) else {}
+    cpus_val, _ = _parse_nonneg_int(machine.get("cpus"), 1)
+    cpus = max(cpus_val, 1)
+    mem_total, _ = _parse_nonneg_int(machine.get("memory_total_bytes"), 0)
+    swap_total, _ = _parse_nonneg_int(machine.get("swap_total_bytes"), 0)
+    memory = sample.get("memory") if isinstance(sample.get("memory"), dict) else {}
+    avail_b, _ = _parse_nonneg_int(memory.get("available_bytes"), 0)
+    swap_used_b, _ = _parse_nonneg_int(memory.get("swap_used_bytes"), 0)
 
     proc_records: list[dict[str, Any]] = []
     for proc in sample.get("processes") or []:
         if not isinstance(proc, dict):
             continue
+        cwd = proc.get("cwd") or proc.get("worktree_root")
+        if isinstance(cwd, str) and _is_under_any_root(cwd, excluded):
+            continue
         name = str(proc.get("name") or "").strip()
         if not name:
             continue
-        cpu_s = max(float(proc.get("cpu_seconds") or 0.0), 0.0)
-        elapsed_s = max(float(proc.get("elapsed_seconds") or 1.0), 1.0)
-        rss = max(int(proc.get("rss_bytes") or 0), 0)
+        pid, pid_ok = _parse_nonneg_int(proc.get("pid"), 0)
+        cpu_s, cpu_ok = _parse_nonneg_float(proc.get("cpu_seconds"), 0.0)
+        elapsed_raw, elapsed_ok = _parse_nonneg_float(proc.get("elapsed_seconds"), 1.0)
+        rss, rss_ok = _parse_nonneg_int(proc.get("rss_bytes"), 0)
+        if not (pid_ok and cpu_ok and elapsed_ok and rss_ok):
+            continue
+        elapsed_s = max(elapsed_raw, 1.0)
         proc_records.append(
             {
-                "pid": int(proc.get("pid") or 0),
+                "pid": pid,
                 "name": name,
                 "cpu_share_per_cpu": (cpu_s / elapsed_s) / cpus,
                 "rss_bytes": rss,
@@ -383,14 +508,19 @@ def _compact_sample_for_history(sample: dict[str, Any], epoch: float) -> dict[st
         if not isinstance(item, dict):
             continue
         path = str(item.get("path") or "").strip()
-        if not path:
+        if not path or _is_under_any_root(path, excluded):
+            continue
+        used_b, u_ok = _parse_nonneg_int(item.get("used_bytes"), 0)
+        fs_total, t_ok = _parse_nonneg_int(item.get("fs_total_bytes"), 0)
+        fs_used, f_ok = _parse_nonneg_int(item.get("fs_used_bytes"), 0)
+        if not (u_ok and t_ok and f_ok):
             continue
         disk_records.append(
             {
                 "path": path,
-                "used_bytes": max(int(item.get("used_bytes") or 0), 0),
-                "fs_total_bytes": max(int(item.get("fs_total_bytes") or 0), 0),
-                "fs_used_bytes": max(int(item.get("fs_used_bytes") or 0), 0),
+                "used_bytes": used_b,
+                "fs_total_bytes": fs_total,
+                "fs_used_bytes": fs_used,
             }
         )
 
@@ -399,8 +529,8 @@ def _compact_sample_for_history(sample: dict[str, Any], epoch: float) -> dict[st
         "cpus": cpus,
         "memory_total_bytes": mem_total,
         "swap_total_bytes": swap_total,
-        "available_bytes": max(int(memory.get("available_bytes") or 0), 0),
-        "swap_used_bytes": max(int(memory.get("swap_used_bytes") or 0), 0),
+        "available_bytes": avail_b,
+        "swap_used_bytes": swap_used_b,
         "processes": proc_records,
         "disk_paths": disk_records,
     }
@@ -422,14 +552,39 @@ def evaluate_sample(
     deadline = started + max(0.05, float(time_budget_seconds))
     excluded = [r for r in (excluded_roots or []) if isinstance(r, str) and r.strip()]
 
-    bounded_sample, notes = _bound_sample(sample)
+    bounded_sample, notes = _bound_sample(sample, excluded_roots=excluded)
     epoch = _parse_timestamp_epoch(bounded_sample.get("timestamp"))
 
-    machine = bounded_sample.get("machine") or {}
-    cpus = max(int(machine.get("cpus") or 1), 1)
-    mem_total = max(int(machine.get("memory_total_bytes") or 0), 0)
-    swap_total = max(int(machine.get("swap_total_bytes") or 0), 0)
-    memory = bounded_sample.get("memory") or {}
+    raw_machine = bounded_sample.get("machine")
+    if raw_machine is not None and not isinstance(raw_machine, dict):
+        notes.append("Sample 'machine' field was not an object; using safe defaults.")
+        machine: dict[str, Any] = {}
+    else:
+        machine = raw_machine or {}
+
+    cpus_val, cpus_ok = _parse_nonneg_int(machine.get("cpus"), 1)
+    if not cpus_ok or cpus_val < 1:
+        notes.append("Sample 'machine.cpus' was invalid; defaulting to 1.")
+        cpus = 1
+    else:
+        cpus = cpus_val
+
+    mem_total, mem_ok = _parse_nonneg_int(machine.get("memory_total_bytes"), 0)
+    if not mem_ok:
+        notes.append("Sample 'machine.memory_total_bytes' was invalid; skipping RAM-relative checks.")
+        mem_total = 0
+
+    swap_total, swap_ok = _parse_nonneg_int(machine.get("swap_total_bytes"), 0)
+    if not swap_ok:
+        notes.append("Sample 'machine.swap_total_bytes' was invalid; ignoring swap total.")
+        swap_total = 0
+
+    raw_memory = bounded_sample.get("memory")
+    if raw_memory is not None and not isinstance(raw_memory, dict):
+        notes.append("Sample 'memory' field was not an object; skipping memory pressure checks.")
+        memory: dict[str, Any] = {}
+    else:
+        memory = raw_memory or {}
 
     findings: list[dict[str, Any]] = []
     budget_exceeded = False
@@ -443,40 +598,70 @@ def evaluate_sample(
     for past in history:
         if not isinstance(past, dict):
             continue
-        past_epoch = float(past.get("epoch") or 0.0)
-        swap_history.append((past_epoch, int(past.get("swap_used_bytes") or 0)))
-        for p in past.get("processes") or []:
-            if not isinstance(p, dict):
-                continue
-            pname = str(p.get("name") or "")
-            if not pname:
-                continue
-            proc_cpu_history.setdefault(pname, []).append(float(p.get("cpu_share_per_cpu") or 0.0))
-            proc_rss_history.setdefault(pname, []).append(int(p.get("rss_bytes") or 0))
-        for d in past.get("disk_paths") or []:
-            if not isinstance(d, dict):
-                continue
-            dpath = str(d.get("path") or "")
-            if not dpath:
-                continue
-            disk_history.setdefault(dpath, []).append((past_epoch, int(d.get("used_bytes") or 0)))
+        past_epoch, pe_ok = _parse_nonneg_float(past.get("epoch"), 0.0)
+        past_swap, ps_ok = _parse_nonneg_int(past.get("swap_used_bytes"), 0)
+        if pe_ok and ps_ok:
+            swap_history.append((past_epoch, past_swap))
+        past_procs = past.get("processes")
+        if isinstance(past_procs, list):
+            # Aggregate per distinct sample so multiple instances of the same
+            # process name in one sample count as one baseline sample.
+            sample_cpu_by_name: dict[str, float] = {}
+            sample_rss_by_name: dict[str, int] = {}
+            for p in past_procs:
+                if not isinstance(p, dict):
+                    continue
+                pname = str(p.get("name") or "")
+                if not pname:
+                    continue
+                pcpu, pcpu_ok = _parse_nonneg_float(p.get("cpu_share_per_cpu"), 0.0)
+                prss, prss_ok = _parse_nonneg_int(p.get("rss_bytes"), 0)
+                if pcpu_ok:
+                    prev_cpu = sample_cpu_by_name.get(pname)
+                    if prev_cpu is None or pcpu > prev_cpu:
+                        sample_cpu_by_name[pname] = pcpu
+                if prss_ok:
+                    prev_rss = sample_rss_by_name.get(pname)
+                    if prev_rss is None or prss > prev_rss:
+                        sample_rss_by_name[pname] = prss
+            for pname, pcpu in sample_cpu_by_name.items():
+                proc_cpu_history.setdefault(pname, []).append(pcpu)
+            for pname, prss in sample_rss_by_name.items():
+                proc_rss_history.setdefault(pname, []).append(prss)
+        past_disks = past.get("disk_paths")
+        if isinstance(past_disks, list):
+            for d in past_disks:
+                if not isinstance(d, dict):
+                    continue
+                dpath = str(d.get("path") or "")
+                if not dpath:
+                    continue
+                dused, dused_ok = _parse_nonneg_int(d.get("used_bytes"), 0)
+                if pe_ok and dused_ok:
+                    disk_history.setdefault(dpath, []).append((past_epoch, dused))
 
+    skipped_procs = 0
     # 1. Process baseline drift (CPU over elapsed time, RSS growth) and leftover lane processes.
     for proc in bounded_sample.get("processes") or []:
         if time.monotonic() > deadline:
             budget_exceeded = True
             break
         if not isinstance(proc, dict):
+            skipped_procs += 1
             continue
         cwd = proc.get("cwd") or proc.get("worktree_root")
         if isinstance(cwd, str) and _is_under_any_root(cwd, excluded):
             continue
 
-        pid = int(proc.get("pid") or 0)
+        pid, pid_ok = _parse_nonneg_int(proc.get("pid"), 0)
         name = str(proc.get("name") or "unknown").strip() or "unknown"
-        cpu_s = max(float(proc.get("cpu_seconds") or 0.0), 0.0)
-        elapsed_s = max(float(proc.get("elapsed_seconds") or 1.0), 1.0)
-        rss = max(int(proc.get("rss_bytes") or 0), 0)
+        cpu_s, cpu_ok = _parse_nonneg_float(proc.get("cpu_seconds"), 0.0)
+        elapsed_raw, elapsed_ok = _parse_nonneg_float(proc.get("elapsed_seconds"), 1.0)
+        rss, rss_ok = _parse_nonneg_int(proc.get("rss_bytes"), 0)
+        if not (pid_ok and cpu_ok and elapsed_ok and rss_ok):
+            skipped_procs += 1
+            continue
+        elapsed_s = max(elapsed_raw, 1.0)
         category = str(proc.get("category") or "other").strip()
         lane_state = proc.get("lane_state")
 
@@ -587,55 +772,71 @@ def evaluate_sample(
                     )
                 )
 
+    if skipped_procs:
+        notes.append(f"Skipped {skipped_procs} malformed process record(s) in sample.")
+
     # 2. Stale git locks with no live holder.
+    skipped_locks = 0
     if not budget_exceeded:
         for lock in bounded_sample.get("git_locks") or []:
             if time.monotonic() > deadline:
                 budget_exceeded = True
                 break
             if not isinstance(lock, dict):
+                skipped_locks += 1
                 continue
             lock_path = str(lock.get("path") or "").strip()
             if not lock_path or _is_under_any_root(lock_path, excluded):
                 continue
             if lock.get("has_live_holder") is True:
                 continue
-            age_s = max(float(lock.get("age_seconds") or 0.0), 0.0)
+            age_s, age_ok = _parse_nonneg_float(lock.get("age_seconds"), 0.0)
+            if not age_ok:
+                skipped_locks += 1
+                continue
             if age_s >= 1800.0:
                 sev = "high"
             elif age_s >= 120.0:
                 sev = "warn"
             else:
                 sev = "info"
+            quoted_lock = shlex.quote(lock_path)
             findings.append(
                 make_finding(
                     finding=f"Stale git lock with no live holder: {lock_path}",
                     evidence=f"Lock file age is {_format_duration(age_s)} and collector reported no live holder.",
                     severity=sev,
                     next_step=(
-                        f"Confirm no git process holds {lock_path} (for example `lsof \"{lock_path}\"`), "
+                        f"Confirm no git process holds {quoted_lock} (for example `lsof -- {quoted_lock}`), "
                         "then remove the stale lock manually."
                     ),
                     category="stale_git_lock",
                     key=f"stale_git_lock:{lock_path}",
                 )
             )
+    if skipped_locks:
+        notes.append(f"Skipped {skipped_locks} malformed git lock record(s) in sample.")
 
     # 3. Disk use by worktree roots, temp, caches, and images, with trend.
+    skipped_disks = 0
     if not budget_exceeded:
         for disk in bounded_sample.get("disk_paths") or []:
             if time.monotonic() > deadline:
                 budget_exceeded = True
                 break
             if not isinstance(disk, dict):
+                skipped_disks += 1
                 continue
             dpath = str(disk.get("path") or "").strip()
             if not dpath or _is_under_any_root(dpath, excluded):
                 continue
             kind = str(disk.get("kind") or "directory").replace("_", " ")
-            used_b = max(int(disk.get("used_bytes") or 0), 0)
-            fs_total = max(int(disk.get("fs_total_bytes") or 0), 0)
-            fs_used = max(int(disk.get("fs_used_bytes") or 0), 0)
+            used_b, u_ok = _parse_nonneg_int(disk.get("used_bytes"), 0)
+            fs_total, t_ok = _parse_nonneg_int(disk.get("fs_total_bytes"), 0)
+            fs_used, f_ok = _parse_nonneg_int(disk.get("fs_used_bytes"), 0)
+            if not (u_ok and t_ok and f_ok):
+                skipped_disks += 1
+                continue
             fs_used_pct = (fs_used / fs_total * 100.0) if fs_total > 0 else 0.0
 
             prior_disk = disk_history.get(dpath, [])
@@ -667,6 +868,7 @@ def evaluate_sample(
                 sev = ""
 
             if sev:
+                quoted_dpath = shlex.quote(dpath)
                 findings.append(
                     make_finding(
                         finding=f"Disk usage pressure on {kind} {dpath}",
@@ -677,64 +879,85 @@ def evaluate_sample(
                         ),
                         severity=sev,
                         next_step=(
-                            f"Inspect largest items under {dpath} (for example `du -sh \"{dpath}\"/*`) "
+                            f"Inspect largest items under {quoted_dpath} (for example `du -sh -- {quoted_dpath}/*`) "
                             "and prune finished worktrees, caches, or unused images manually."
                         ),
                         category="disk_usage",
                         key=f"disk_usage:{dpath}",
                     )
                 )
+    if skipped_disks:
+        notes.append(f"Skipped {skipped_disks} malformed disk path record(s) in sample.")
 
     # 4. Swap and memory pressure trends.
-    if not budget_exceeded and mem_total > 0:
-        avail_b = max(int(memory.get("available_bytes") or 0), 0)
-        swap_used_b = max(int(memory.get("swap_used_bytes") or 0), 0)
-        pressure = str(memory.get("pressure") or "normal").strip().lower()
-        avail_pct = (avail_b / mem_total) * 100.0
-        swap_pct = (swap_used_b / swap_total * 100.0) if swap_total > 0 else 0.0
+    if not budget_exceeded and mem_total > 0 and memory:
+        has_avail = "available_bytes" in memory and memory.get("available_bytes") is not None
+        avail_b, avail_ok = _parse_nonneg_int(memory.get("available_bytes"), 0) if has_avail else (0, True)
+        has_swap = "swap_used_bytes" in memory and memory.get("swap_used_bytes") is not None
+        swap_used_b, swap_u_ok = _parse_nonneg_int(memory.get("swap_used_bytes"), 0) if has_swap else (0, True)
+        if not (avail_ok and swap_u_ok):
+            notes.append("Sample 'memory' metrics were malformed; skipping memory pressure check.")
+        else:
+            pressure = str(memory.get("pressure") or "normal").strip().lower()
+            avail_pct = (avail_b / mem_total) * 100.0 if has_avail else None
+            swap_pct = (swap_used_b / swap_total * 100.0) if (has_swap and swap_total > 0) else 0.0
 
-        swap_growing = False
-        swap_trend_text = "no prior samples yet"
-        if swap_history:
-            earliest_swap = swap_history[0][1]
-            delta_swap = swap_used_b - earliest_swap
-            sign = "+" if delta_swap >= 0 else "-"
-            swap_trend_text = f"{sign}{_format_bytes(abs(delta_swap))} over {len(swap_history)} samples"
-            if len(swap_history) >= min_baseline_samples:
-                base_swap = statistics.median([s for _, s in swap_history])
-                swap_delta_base = swap_used_b - base_swap
-                swap_delta_pct_ram = (swap_delta_base / mem_total) * 100.0
-                swap_delta_pct_swap = (swap_delta_base / swap_total * 100.0) if swap_total > 0 else 0.0
-                if swap_delta_base > 0 and (swap_delta_pct_ram >= 5.0 or swap_delta_pct_swap >= 15.0):
-                    swap_growing = True
+            swap_growing = False
+            swap_trend_text = "no prior samples yet"
+            if has_swap and swap_history:
+                earliest_swap = swap_history[0][1]
+                delta_swap = swap_used_b - earliest_swap
+                sign = "+" if delta_swap >= 0 else "-"
+                swap_trend_text = f"{sign}{_format_bytes(abs(delta_swap))} over {len(swap_history)} samples"
+                if len(swap_history) >= min_baseline_samples:
+                    base_swap = statistics.median([s for _, s in swap_history])
+                    swap_delta_base = swap_used_b - base_swap
+                    swap_delta_pct_ram = (swap_delta_base / mem_total) * 100.0
+                    swap_delta_pct_swap = (swap_delta_base / swap_total * 100.0) if swap_total > 0 else 0.0
+                    if swap_delta_base > 0 and (swap_delta_pct_ram >= 5.0 or swap_delta_pct_swap >= 15.0):
+                        swap_growing = True
 
-        sev = ""
-        if pressure == "critical" or avail_pct <= 5.0 or (swap_total > 0 and swap_pct >= 80.0):
-            sev = "high"
-        elif pressure in ("warn", "warning") or avail_pct <= 15.0 or (swap_total > 0 and swap_pct >= 50.0) or swap_growing:
-            sev = "warn"
+            sev = ""
+            if (
+                pressure == "critical"
+                or (avail_pct is not None and avail_pct <= 5.0)
+                or (has_swap and swap_total > 0 and swap_pct >= 80.0)
+            ):
+                sev = "high"
+            elif (
+                pressure in ("warn", "warning")
+                or (avail_pct is not None and avail_pct <= 15.0)
+                or (has_swap and swap_total > 0 and swap_pct >= 50.0)
+                or swap_growing
+            ):
+                sev = "warn"
 
-        if sev:
-            swap_part = (
-                f"swap {_format_bytes(swap_used_b)} / {_format_bytes(swap_total)} ({swap_pct:.1f}%, trend {swap_trend_text})"
-                if swap_total > 0
-                else f"swap {_format_bytes(swap_used_b)} (trend {swap_trend_text})"
-            )
-            findings.append(
-                make_finding(
-                    finding="Elevated memory pressure or swap growth",
-                    evidence=(
-                        f"Available RAM is {_format_bytes(avail_b)} ({avail_pct:.1f}% of {_format_bytes(mem_total)}), "
-                        f"pressure={pressure}, {swap_part}."
-                    ),
-                    severity=sev,
-                    next_step=(
-                        "Inspect top memory consumers and close unused apps, browsers, or finished lanes manually."
-                    ),
-                    category="swap_memory_pressure",
-                    key="swap_memory_pressure:machine",
+            if sev:
+                avail_part = (
+                    f"Available RAM is {_format_bytes(avail_b)} ({avail_pct:.1f}% of {_format_bytes(mem_total)})"
+                    if avail_pct is not None
+                    else f"Available RAM not reported (total {_format_bytes(mem_total)})"
                 )
-            )
+                if has_swap:
+                    swap_part = (
+                        f"swap {_format_bytes(swap_used_b)} / {_format_bytes(swap_total)} ({swap_pct:.1f}%, trend {swap_trend_text})"
+                        if swap_total > 0
+                        else f"swap {_format_bytes(swap_used_b)} (trend {swap_trend_text})"
+                    )
+                else:
+                    swap_part = "swap not reported"
+                findings.append(
+                    make_finding(
+                        finding="Elevated memory pressure or swap growth",
+                        evidence=f"{avail_part}, pressure={pressure}, {swap_part}.",
+                        severity=sev,
+                        next_step=(
+                            "Inspect top memory consumers and close unused apps, browsers, or finished lanes manually."
+                        ),
+                        category="swap_memory_pressure",
+                        key="swap_memory_pressure:machine",
+                    )
+                )
 
     if budget_exceeded:
         notes.append(
@@ -742,7 +965,7 @@ def evaluate_sample(
             "remaining checks were skipped to keep sampling bounded."
         )
 
-    compact = _compact_sample_for_history(bounded_sample, epoch)
+    compact = _compact_sample_for_history(bounded_sample, epoch, excluded_roots=excluded)
     updated_history = (list(history) + [compact])[-MAX_HISTORY_SAMPLES:]
     return findings, updated_history, notes
 
@@ -757,7 +980,8 @@ def select_notifications(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Select findings that cross the notify bar and are not in cooldown."""
     min_rank = SEVERITY_RANK.get(min_severity, SEVERITY_RANK["warn"])
-    sent_map = dict(notify_state.get("sent") or {})
+    raw_sent = notify_state.get("sent") if isinstance(notify_state, dict) else None
+    sent_map = dict(raw_sent) if isinstance(raw_sent, dict) else {}
     to_notify: list[dict[str, Any]] = []
 
     for item in findings:
@@ -801,6 +1025,8 @@ def dispatch_notifications(
             input=payload,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=max(0.1, float(timeout_seconds)),
             check=False,
         )
@@ -808,6 +1034,8 @@ def dispatch_notifications(
         return "Notifier hook command was missing or not executable; findings remain in latest-report.json."
     except subprocess.TimeoutExpired:
         return f"Notifier hook timed out after {timeout_seconds:.1f}s; findings remain in latest-report.json."
+    except UnicodeDecodeError:
+        return "Notifier hook produced unreadable output; findings remain in latest-report.json."
     if proc.returncode != 0:
         return f"Notifier hook exited with status {proc.returncode}; findings remain in latest-report.json."
     return None
@@ -833,12 +1061,23 @@ def record_and_report(
     baseline_data, baseline_note = _load_json_dict(baseline_path_for(state_dir))
     if baseline_note:
         notes.append(baseline_note)
-    history = list((baseline_data or {}).get("samples") or [])
+    raw_samples = (baseline_data or {}).get("samples")
+    if raw_samples is None:
+        history: list[dict[str, Any]] = []
+    elif isinstance(raw_samples, list):
+        history = list(raw_samples)
+    else:
+        notes.append("Baseline state 'samples' was not a list; starting fresh.")
+        history = []
 
     notify_data, notify_load_note = _load_json_dict(notify_state_path_for(state_dir))
     if notify_load_note:
         notes.append(notify_load_note)
-    notify_state = notify_data or {"schema_version": CORE_SCHEMA_VERSION, "sent": {}}
+    if notify_data is not None and not isinstance(notify_data.get("sent", {}), dict):
+        notes.append("Notify state 'sent' was not an object; resetting notify state.")
+        notify_state: dict[str, Any] = {"schema_version": CORE_SCHEMA_VERSION, "sent": {}}
+    else:
+        notify_state = notify_data or {"schema_version": CORE_SCHEMA_VERSION, "sent": {}}
 
     doctor_result = run_work_repo_doctor_hook(
         work_repo_doctor_cmd,
@@ -857,52 +1096,47 @@ def record_and_report(
     )
     notes.extend(eval_notes)
 
-    if doctor_result.note:
-        findings.append(
-            make_finding(
-                finding="Work-repo machine doctor unavailable or not yet schema-pinned",
-                evidence=doctor_result.note,
-                severity="info",
-                next_step=(
-                    "Groundwork carried on with its own collectors; no action needed unless "
-                    "you expect the work-repo doctor to be active here."
-                ),
-                category="work_repo_doctor",
-                key="work_repo_doctor:degraded",
-            )
-        )
-
     findings.extend(doctor_result.findings)
     findings.sort(key=lambda f: SEVERITY_RANK.get(str(f.get("severity")), 0), reverse=True)
 
     now_epoch = _parse_timestamp_epoch(sample.get("timestamp"))
-    to_notify, updated_notify_state = select_notifications(
-        findings,
-        notify_state,
-        now_epoch,
-        min_severity=min_notify_severity,
-        cooldown_seconds=cooldown_seconds,
-    )
-    notify_err = dispatch_notifications(
-        to_notify,
-        notify_cmd,
-        timeout_seconds=notify_timeout_seconds,
-    )
-    if notify_err:
-        notes.append(notify_err)
+    notified_count = 0
+    final_notify_state = notify_state
+    if notify_cmd:
+        to_notify, candidate_notify_state = select_notifications(
+            findings,
+            notify_state,
+            now_epoch,
+            min_severity=min_notify_severity,
+            cooldown_seconds=cooldown_seconds,
+        )
+        if to_notify:
+            notify_err = dispatch_notifications(
+                to_notify,
+                notify_cmd,
+                timeout_seconds=notify_timeout_seconds,
+            )
+            if notify_err:
+                notes.append(notify_err)
+            else:
+                notified_count = len(to_notify)
+                final_notify_state = candidate_notify_state
 
     # Deduplicate notes while preserving order.
     deduped_notes = list(dict.fromkeys(notes))
 
-    machine = sample.get("machine") or {}
+    machine = sample.get("machine") if isinstance(sample.get("machine"), dict) else {}
+    cpus_val, _ = _parse_nonneg_int(machine.get("cpus"), 1)
+    mem_val, _ = _parse_nonneg_int(machine.get("memory_total_bytes"), 0)
+    swap_val, _ = _parse_nonneg_int(machine.get("swap_total_bytes"), 0)
     report: dict[str, Any] = {
         "schema_version": CORE_SCHEMA_VERSION,
         "timestamp": sample.get("timestamp") or datetime.fromtimestamp(now_epoch, tz=timezone.utc).isoformat(),
         "observe_only": True,
         "machine": {
-            "cpus": max(int(machine.get("cpus") or 1), 1),
-            "memory_total_bytes": max(int(machine.get("memory_total_bytes") or 0), 0),
-            "swap_total_bytes": max(int(machine.get("swap_total_bytes") or 0), 0),
+            "cpus": max(cpus_val, 1),
+            "memory_total_bytes": mem_val,
+            "swap_total_bytes": swap_val,
             "os": str(machine.get("os") or "unknown"),
         },
         "baseline_samples": len(updated_history),
@@ -911,7 +1145,7 @@ def record_and_report(
             "excluded_roots": combined_excluded,
         },
         "findings": findings,
-        "notified_count": len(to_notify),
+        "notified_count": notified_count,
         "notes": deduped_notes,
         "report_path": str(report_path_for(state_dir)),
     }
@@ -920,7 +1154,7 @@ def record_and_report(
         baseline_path_for(state_dir),
         {"schema_version": CORE_SCHEMA_VERSION, "samples": updated_history},
     )
-    _atomic_write_json(notify_state_path_for(state_dir), updated_notify_state)
+    _atomic_write_json(notify_state_path_for(state_dir), final_notify_state)
     _atomic_write_json(report_path_for(state_dir), report)
     return report
 
@@ -976,13 +1210,19 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--format", choices=("text", "json"), default="text")
     p_rec.add_argument(
         "--work-repo-doctor-cmd",
-        nargs="+",
-        default=None,
-        help="Optional command to invoke a work-repo machine doctor.",
+        default="",
+        help=(
+            "Optional command string (shell-split via shlex) to invoke a work-repo "
+            "machine doctor, e.g. './tools/agent doctor --machine --json'."
+        ),
     )
     p_rec.add_argument("--work-repo-cwd", default=None, help="Optional working directory for work-repo doctor.")
     p_rec.add_argument("--exclude-root", action="append", default=[], help="Path root owned by a work-repo doctor.")
-    p_rec.add_argument("--notify-cmd", nargs="+", default=None, help="Optional platform notifier hook command.")
+    p_rec.add_argument(
+        "--notify-cmd",
+        default="",
+        help="Optional platform notifier hook command string (shell-split via shlex).",
+    )
     p_rec.add_argument("--min-notify-severity", choices=SEVERITY_LEVELS, default="warn")
     p_rec.add_argument("--cooldown-seconds", type=int, default=DEFAULT_NOTIFY_COOLDOWN_SECONDS)
     p_rec.add_argument("--time-budget", type=float, default=DEFAULT_TIME_BUDGET_SECONDS)
@@ -1005,14 +1245,20 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(sample, dict):
             print("error: sample JSON must be an object", file=sys.stderr)
             return 2
+        try:
+            doctor_cmd = shlex.split(args.work_repo_doctor_cmd) if args.work_repo_doctor_cmd.strip() else None
+            notify_cmd = shlex.split(args.notify_cmd) if args.notify_cmd.strip() else None
+        except ValueError as exc:
+            print(f"error: invalid hook command syntax: {exc}", file=sys.stderr)
+            return 2
         sdir = Path(args.state_dir) if args.state_dir else default_state_dir()
         report = record_and_report(
             sample,
             state_dir=sdir,
-            work_repo_doctor_cmd=args.work_repo_doctor_cmd,
+            work_repo_doctor_cmd=doctor_cmd,
             work_repo_cwd=args.work_repo_cwd,
             excluded_roots=args.exclude_root,
-            notify_cmd=args.notify_cmd,
+            notify_cmd=notify_cmd,
             min_notify_severity=args.min_notify_severity,
             cooldown_seconds=args.cooldown_seconds,
             time_budget_seconds=args.time_budget,
