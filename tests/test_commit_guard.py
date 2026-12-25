@@ -52,18 +52,16 @@ class GuardTest(unittest.TestCase):
 
     def test_valid_commit(self):
         self.assertEqual(self.msg_check("feat: x\n").returncode, 0)
+        self.assertEqual(self.msg_check("feat: x\n# Co-authored-by: a\n").returncode, 0)
+        self.assertEqual(self.msg_check("feat: x\n\nAgent-Session: abc-123\n").returncode, 0)
+        env = dict(self.env, GIT_AUTHOR_EMAIL="someone@gmail.com")
+        self.assertEqual(self.msg_check("feat: x\n", env=env).returncode, 0)
 
     def test_bad_trailer_any_case(self):
         for t in ("Co-authored-by: A <a@example.com>", "CO-AUTHORED-BY: A", "  co-Authored-By : A"):
             r = self.msg_check(f"feat: x\n\n{t}\n")
             self.assertEqual(r.returncode, 1, t)
             self.assertIn("Co-authored-by", r.stderr)
-
-    def test_comment_line_ignored(self):
-        self.assertEqual(self.msg_check("feat: x\n# Co-authored-by: a\n").returncode, 0)
-
-    def test_agent_session_allowed(self):
-        self.assertEqual(self.msg_check("feat: x\n\nAgent-Session: abc-123\n").returncode, 0)
 
     def test_denylisted_author_and_committer(self):
         for key in ("AUTHOR", "COMMITTER"):
@@ -73,10 +71,6 @@ class GuardTest(unittest.TestCase):
             self.assertIn(key.lower(), r.stderr)
         env = dict(self.env, GIT_AUTHOR_EMAIL="me@Example-Org.test")
         self.assertEqual(self.msg_check("feat: x\n", env=env).returncode, 1)
-
-    def test_personal_email_not_rejected(self):
-        env = dict(self.env, GIT_AUTHOR_EMAIL="someone@gmail.com")
-        self.assertEqual(self.msg_check("feat: x\n", env=env).returncode, 0)
 
     def test_missing_denylist_disables_identity_rule(self):
         self.deny.unlink()
@@ -168,6 +162,8 @@ class GuardTest(unittest.TestCase):
         tip, rsha = self.merged_main_branch()
         r = self.branch_push_check(tip, rsha)
         self.assertEqual(r.returncode, 0, r.stderr)
+        r_new = self.branch_push_check(tip, "0" * 40)
+        self.assertEqual(r_new.returncode, 0, r_new.stderr)
         # Also through git itself, with the guard as the pre-push hook.
         hooks = Path(self.tmp.name) / "hooks"
         hooks.mkdir()
@@ -185,11 +181,6 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"in commit {bad}", r.stderr)
         self.assertEqual(r.stderr.count("Co-authored-by trailer"), 1, r.stderr)
-
-    def test_new_branch_merging_published_main_pushes(self):
-        tip, _ = self.merged_main_branch()
-        r = self.branch_push_check(tip, "0" * 40)
-        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_missing_remote_tracking_ref_fails_closed(self):
         tip, rsha = self.merged_main_branch()
