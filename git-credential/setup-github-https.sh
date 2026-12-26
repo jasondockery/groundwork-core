@@ -3,14 +3,16 @@
 # per-owner gh accounts. Platform installers call it; see README.md.
 #
 #   setup-github-https.sh [--map OWNER=ACCOUNT]... [--helper PATH]
+#                         [--install-gh-wrapper DIR]
 #
 # Writes exactly two things: the Groundwork-owned file
 # ${XDG_CONFIG_HOME:-~/.config}/groundwork/github-https.gitconfig, regenerated
 # from the arguments (staged to a temp file and renamed atomically while a
 # single lock guards the whole run), and one include.path line in the global
 # config through `git config --global --add`, only when it is not already
-# included. It also installs the helper to a stable path, sets gh's
-# git_protocol to https when it is not already https, and verifies that no
+# included. It also installs the helper to a stable path, optionally installs
+# gh-owner-wrapper.sh as DIR/gh when --install-gh-wrapper DIR is given, sets
+# gh's git_protocol to https when it is not already https, and verifies that no
 # later github.com credential block shadows the owned file and that every
 # mapped owner passes the nonce probe. A second run with the same arguments
 # writes nothing. Verify repos with check-github-https.sh.
@@ -22,15 +24,18 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 install_dir=${XDG_DATA_HOME:-$HOME/.local/share}/groundwork/git-credential
 file=$(owned_file)
 helper=
+wrapper_dir=
+wrapper_target=
 maps=()
 
-usage() { echo "usage: ${0##*/} [--map OWNER=ACCOUNT]... [--helper PATH]" >&2; exit 64; }
+usage() { echo "usage: ${0##*/} [--map OWNER=ACCOUNT]... [--helper PATH] [--install-gh-wrapper DIR]" >&2; exit 64; }
 die() { printf 'setup-github-https: %s\n' "$1" >&2; exit "${2:-1}"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --map) [ $# -ge 2 ] || usage; maps+=("$2"); shift 2 ;;
     --helper) [ $# -ge 2 ] || usage; helper=$2; shift 2 ;;
+    --install-gh-wrapper) [ $# -ge 2 ] || usage; wrapper_dir=$2; shift 2 ;;
     *) usage ;;
   esac
 done
@@ -59,7 +64,28 @@ else
   helper=$install_dir/owner-credential-helper.sh
   check_path "$helper" 1
 fi
+is_gh_wrapper() {
+  local f=$1 l1="" l2=""
+  [ -r "$f" ] && [ ! -d "$f" ] || return 1
+  {
+    IFS= read -r l1 || true
+    IFS= read -r l2 || true
+  } <<EOF
+$(dd if="$f" bs=128 count=1 2>/dev/null | tr -d '\0')
+EOF
+  [ "$l1" = "# groundwork-gh-owner-wrapper" ] || [ "$l2" = "# groundwork-gh-owner-wrapper" ]
+}
+
 check_path "$file" 1
+if [ -n "$wrapper_dir" ]; then
+  check_path "$wrapper_dir" 64
+  wrapper_target=$wrapper_dir/gh
+  if [ -e "$wrapper_target" ] || [ -L "$wrapper_target" ]; then
+    if [ -L "$wrapper_target" ] || ! is_gh_wrapper "$wrapper_target"; then
+      die "refusing to overwrite existing non-Groundwork file: $wrapper_target" 1
+    fi
+  fi
+fi
 gh=$("$here/owner-credential-helper.sh" gh-path) || die "gh not found; install it or set GROUNDWORK_GH"
 check_path "$gh" 1
 
@@ -95,10 +121,11 @@ take_lock() {
   fi
 }
 
-# stage_replace TARGET: compare $tmp against TARGET; rename atomically if different.
+# stage_replace TARGET: compare $tmp against TARGET (and require TARGET to be
+# executable when $tmp is); rename atomically if different.
 stage_replace() {
   local t=$tmp
-  if cmp -s "$t" "$1"; then
+  if cmp -s "$t" "$1" && { [ ! -x "$t" ] || [ -x "$1" ]; }; then
     rm -f "$t"
     tmp=
   else
@@ -117,6 +144,15 @@ if [ "$helper" = "$install_dir/owner-credential-helper.sh" ] \
   cat "$here/owner-credential-helper.sh" > "$tmp"
   chmod 0755 "$tmp"
   stage_replace "$helper"
+fi
+
+if [ -n "$wrapper_target" ] \
+   && ! { cmp -s "$here/gh-owner-wrapper.sh" "$wrapper_target" && [ -x "$wrapper_target" ]; }; then
+  mkdir -p "$wrapper_dir"
+  tmp=$(mktemp "$wrapper_dir/.gh-owner-wrapper.XXXXXX")
+  cat "$here/gh-owner-wrapper.sh" > "$tmp"
+  chmod 0755 "$tmp"
+  stage_replace "$wrapper_target"
 fi
 
 # Chain: empty reset (drops osxkeychain or store from wider scopes), the owner

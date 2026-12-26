@@ -7,12 +7,14 @@
 # It asks git instead of modelling it. Prerequisites: the owned file is
 # included from the global config, no later github.com credential block
 # shadows it, the helper it names is executable, and every mapped account is
-# logged in to gh. Routing: for each mapped owner, `git credential fill` in
-# nonce-probe mode (see probe in the lib) must return the mapped account and
-# the exact probe nonce, outside any repository and inside each repository
-# given or found up to three levels under each --root (probing the repo's real
-# GitHub HTTPS remotes where present). Prints ok:, FAIL: and fix: lines; exits
-# 1 when anything fails. Writes nothing and prints no token.
+# logged in to gh. Routing: outside any repository, every mapped owner is
+# probed via `git credential fill` in nonce-probe mode (see probe in the lib).
+# Inside each repository given or found up to three levels under each --root,
+# the doctor inspects the repository's GitHub remote URLs (HTTPS and SSH) and
+# probes only the mapped account for each GitHub owner that repository actually
+# points to; repositories with no GitHub remote or only unmapped GitHub owners
+# are skipped with an informational ok: line. Prints ok:, FAIL: and fix: lines;
+# exits 1 when anything fails. Writes nothing and prints no token.
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd -P)
@@ -95,49 +97,74 @@ probe_one() {
   fi
 }
 
-# check_routing DIR: each mapped owner's routing, as git resolves it from DIR.
-# Inside a repository, probes the repo's real GitHub HTTPS remotes for that
-# owner where present; otherwise probes <owner>/groundwork-doctor-probe.git.
-check_routing() {
-  local dir=$1 k v owner where=${1:-outside any repository}
-  local remote_paths="" rurl rp rp_owner seen_paths matched
-  if [ -n "$dir" ]; then
-    while read -r _ rurl; do
-      [ -n "$rurl" ] || continue
-      if rp=$(github_https_path "$rurl"); then
-        remote_paths="${remote_paths}${rp}"$'\n'
-      fi
-    done <<EOF
-$(git -C "$dir" config --get-regexp '^remote\..*\.url$' 2>/dev/null || true)
-EOF
-  fi
+# lookup_mapped OWNER: prints "<mapped-owner> <account>" if OWNER (compared
+# case-insensitively) appears in $mapped, else returns 1.
+lookup_mapped() {
+  local want k v o
+  want=$(lower "$1")
   while read -r k v; do
     [ -n "$k" ] || continue
-    owner=${k#ghaccount.}
-    matched=0
-    seen_paths=$'\n'
-    if [ -n "$remote_paths" ]; then
-      while IFS= read -r rp; do
-        [ -n "$rp" ] || continue
-        rp_owner=$(lower "${rp%%/*}")
-        if [ "$rp_owner" = "$(lower "$owner")" ]; then
-          case "$seen_paths" in
-            *$'\n'"$rp"$'\n'*) continue ;;
-          esac
-          seen_paths="${seen_paths}${rp}"$'\n'
-          matched=1
-          probe_one "$dir" "$owner" "$v" "$rp" "$where"
-        fi
-      done <<EOF
-$remote_paths
-EOF
-    fi
-    if [ "$matched" = 0 ]; then
-      probe_one "$dir" "$owner" "$v" "$owner/groundwork-doctor-probe.git" "$where"
+    o=${k#ghaccount.}
+    if [ "$(lower "$o")" = "$want" ]; then
+      printf '%s %s\n' "$o" "$v"
+      return 0
     fi
   done <<EOF
 $mapped
 EOF
+  return 1
+}
+
+# check_routing DIR: outside any repository (DIR empty), probes every mapped
+# owner. Inside a repository, inspects its GitHub remotes (HTTPS and SSH) and
+# probes only the mapped account(s) for the GitHub owner(s) that repo uses;
+# unmapped owners and repos without GitHub remotes are reported as skipped.
+check_routing() {
+  local dir=$1 k v owner where=${1:-outside any repository}
+  local line rurl rp rp_owner_raw rp_owner seen_paths seen_unmapped found_gh match m_owner m_account safe_owner
+  if [ -z "$dir" ]; then
+    while read -r k v; do
+      [ -n "$k" ] || continue
+      owner=${k#ghaccount.}
+      probe_one "" "$owner" "$v" "$owner/groundwork-doctor-probe.git" "$where"
+    done <<EOF
+$mapped
+EOF
+    return 0
+  fi
+
+  found_gh=0
+  seen_paths=$'\n'
+  seen_unmapped=$'\n'
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    rurl=${line#* }
+    rp=$(github_remote_path "$rurl") || continue
+    found_gh=1
+    case "$seen_paths" in
+      *$'\n'"$rp"$'\n'*) continue ;;
+    esac
+    seen_paths="${seen_paths}${rp}"$'\n'
+    rp_owner_raw=${rp%%/*}
+    rp_owner=$(lower "$rp_owner_raw")
+    if match=$(lookup_mapped "$rp_owner"); then
+      m_owner=${match%% *}
+      m_account=${match#* }
+      probe_one "$dir" "$m_owner" "$m_account" "$rp" "$where"
+    else
+      case "$seen_unmapped" in
+        *$'\n'"$rp_owner"$'\n'*) continue ;;
+      esac
+      seen_unmapped="${seen_unmapped}${rp_owner}"$'\n'
+      if safe_user "$rp_owner_raw"; then safe_owner=$rp_owner_raw; else safe_owner="(redacted)"; fi
+      ok "unmapped GitHub owner $safe_owner (skipped) ($where)"
+    fi
+  done <<EOF
+$(git -C "$dir" config --get-regexp '^remote\..*\.url$' 2>/dev/null || true)
+EOF
+  if [ "$found_gh" = 0 ]; then
+    ok "no GitHub remote (skipped) ($where)"
+  fi
 }
 check_routing ""
 for r in ${repos[@]+"${repos[@]}"}; do
