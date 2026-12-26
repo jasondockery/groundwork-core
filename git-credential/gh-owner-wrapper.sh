@@ -21,22 +21,36 @@ lower() { LC_ALL=C printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'; }
 
 self=${BASH_SOURCE[0]:-$0}
 
+# True if FILE (following symlinks) is a Groundwork gh-owner-wrapper script.
+# Reads at most 128 bytes so real gh binaries are never scanned.
+is_gh_wrapper() {
+  local f=$1 l1="" l2=""
+  [ -r "$f" ] && [ ! -d "$f" ] || return 1
+  {
+    IFS= read -r l1 || true
+    IFS= read -r l2 || true
+  } <<EOF
+$(dd if="$f" bs=128 count=1 2>/dev/null | tr -d '\0')
+EOF
+  [ "$l1" = "# groundwork-gh-owner-wrapper" ] || [ "$l2" = "# groundwork-gh-owner-wrapper" ]
+}
+
 is_real_gh() {
   local cand=$1
   [ -n "$cand" ] && [ ! -d "$cand" ] && [ -x "$cand" ] || return 1
   if [ -n "$self" ] && [ "$cand" -ef "$self" ]; then
     return 1
   fi
-  return 0
+  ! is_gh_wrapper "$cand"
 }
 
 # Resolve real gh in the same order as owner-credential-helper.sh gh-path:
 # GROUNDWORK_GH, global groundwork.ghPath, mise shim, then PATH, skipping this
-# wrapper itself wherever it appears.
+# wrapper and any other Groundwork wrapper copy wherever it appears.
 find_real_gh() {
   local p rest dir cand
   for p in "${GROUNDWORK_GH:-}" "$(gcfg --get groundwork.ghPath)" \
-           "$HOME/.local/share/mise/shims/gh"; do
+           "${HOME:+$HOME/.local/share/mise/shims/gh}"; do
     if is_real_gh "$p"; then
       printf '%s\n' "$p"
       return 0
@@ -167,20 +181,31 @@ if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
   exec "$real_gh" "$@"
 fi
 
+# Never inject a github.com token when GH_HOST targets another host.
+if [ -n "${GH_HOST:-}" ] && [ "$(lower "$GH_HOST")" != github.com ]; then
+  exec "$real_gh" "$@"
+fi
+
 # No arguments: pass through cleanly.
 if [ $# -eq 0 ]; then
   exec "$real_gh"
 fi
 
-# Scan argv for subcommand and -R/--repo, stopping at `--`.
+# Scan argv for subcommand, -R/--repo, and --hostname, stopping at `--`.
+# Consume separate value arguments for common value-taking gh flags so a value
+# like `--title "-R foo/bar"` is not mistaken for a repo flag.
 first_cmd=
 repo_arg=
 repo_seen=0
-skip_next=0
+host_arg=
+skip_kind=
 for arg in "$@"; do
-  if [ "$skip_next" = 1 ]; then
-    repo_arg=$arg
-    skip_next=0
+  if [ -n "$skip_kind" ]; then
+    case "$skip_kind" in
+      repo) repo_arg=$arg ;;
+      host) host_arg=$arg ;;
+    esac
+    skip_kind=
     continue
   fi
   case "$arg" in
@@ -189,15 +214,28 @@ for arg in "$@"; do
       ;;
     -R|--repo)
       repo_seen=1
-      skip_next=1
+      skip_kind=repo
       ;;
     --repo=*)
       repo_seen=1
       repo_arg=${arg#--repo=}
       ;;
+    -R=*)
+      repo_seen=1
+      repo_arg=${arg#-R=}
+      ;;
     -R*)
       repo_seen=1
       repo_arg=${arg#-R}
+      ;;
+    --hostname)
+      skip_kind=host
+      ;;
+    --hostname=*)
+      host_arg=${arg#--hostname=}
+      ;;
+    -b|--body|-t|--title|-m|--message|-F|--body-file|--field|-f|--raw-field|--format|-H|--header|-q|--jq|-n|--notes|--notes-file|--template|-X|--method|--json|-l|--limit|--label|-L|-B|--base|--head|-a|--assignee|--author|-s|--state|-S|--search|-r|--reviewer|-p|--project|--milestone|--input)
+      skip_kind=value
       ;;
     -*)
       ;;
@@ -209,14 +247,21 @@ for arg in "$@"; do
   esac
 done
 
-# Always pass through `gh auth ...`, flag-only invocations, or trailing -R/--repo.
-if [ "$first_cmd" = auth ] || [ -z "$first_cmd" ] || [ "$skip_next" = 1 ]; then
+# Always pass through `gh auth ...`, flag-only invocations, trailing value flags,
+# or explicit non-github.com --hostname.
+if [ "$first_cmd" = auth ] || [ -z "$first_cmd" ] || [ -n "$skip_kind" ]; then
+  exec "$real_gh" "$@"
+fi
+if [ -n "$host_arg" ] && [ "$(lower "$host_arg")" != github.com ]; then
   exec "$real_gh" "$@"
 fi
 
+# Precedence matches gh: -R/--repo > GH_REPO > local origin remote.
 owner=
 if [ "$repo_seen" = 1 ]; then
   owner=$(owner_from_repo_arg "$repo_arg") || exec "$real_gh" "$@"
+elif [ -n "${GH_REPO:-}" ]; then
+  owner=$(owner_from_repo_arg "$GH_REPO") || exec "$real_gh" "$@"
 else
   origin_url=$(git remote get-url origin 2>/dev/null) || exec "$real_gh" "$@"
   owner=$(owner_from_url "$origin_url") || exec "$real_gh" "$@"

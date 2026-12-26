@@ -179,17 +179,24 @@ changing `gh`'s active account:
 
 1. **Real `gh` resolution (never recurses)**: looks up `GROUNDWORK_GH`, global
    `groundwork.ghPath`, the mise shim `~/.local/share/mise/shims/gh`, and then
-   `PATH`, skipping the wrapper itself (by inode identity, including symlinks)
-   wherever it appears.
-2. **Environment tokens win**: if `GH_TOKEN` or `GITHUB_TOKEN` is already set
-   and non-empty, the wrapper leaves it untouched and `exec`s the real `gh`.
+   `PATH`, skipping any Groundwork `gh` wrapper (by inode identity and by the
+   `# groundwork-gh-owner-wrapper` marker in its first two lines, including
+   symlinks and separate copies) wherever it appears. `owner-credential-helper.sh gh-path`
+   and `setup-github-https.sh` apply the same wrapper check so setup always
+   records the real `gh` binary.
+2. **Environment tokens and non-`github.com` hosts win**: if `GH_TOKEN` or
+   `GITHUB_TOKEN` is already set and non-empty, or if `GH_HOST` or
+   `--hostname` targets a host other than `github.com` (case-insensitive), the
+   wrapper leaves the environment untouched and `exec`s the real `gh`.
 3. **`gh auth ...` always passes through**: `gh auth status`, `gh auth login`,
    `gh auth token`, `gh auth switch`, etc. are always `exec`d directly to the
    real `gh` with no token injection.
-4. **Owner resolution**: reads `-R` / `--repo` (`[HOST/]OWNER/REPO` or a
-   GitHub HTTPS/SSH URL, stopping at `--`) if passed; otherwise reads the
-   current repository's `origin` remote URL. When `-R`/`--repo` is given, it
-   never falls back to `origin`.
+4. **Owner resolution**: follows `gh` precedence (`-R`/`--repo` > `GH_REPO` >
+   the current repository's `origin` remote). `-R`/`--repo` accepts
+   `[HOST/]OWNER/REPO` or a GitHub HTTPS/SSH URL (including `-R=OWNER/REPO`,
+   stopping at `--` and consuming values of common value-taking flags so
+   values like `--title "-R x"` are not mistaken for repo flags). When
+   `-R`/`--repo` or `GH_REPO` is set, it never falls back to `origin`.
 5. **Global-only map lookup**: looks up `ghaccount.<owner>` (case-insensitive)
    with `git config --global --includes` from outside any repository, so a
    repository's local `.git/config` or `includeIf` cannot choose the account.

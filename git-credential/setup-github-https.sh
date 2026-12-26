@@ -64,34 +64,29 @@ else
   helper=$install_dir/owner-credential-helper.sh
   check_path "$helper" 1
 fi
+is_gh_wrapper() {
+  local f=$1 l1="" l2=""
+  [ -r "$f" ] && [ ! -d "$f" ] || return 1
+  {
+    IFS= read -r l1 || true
+    IFS= read -r l2 || true
+  } <<EOF
+$(dd if="$f" bs=128 count=1 2>/dev/null | tr -d '\0')
+EOF
+  [ "$l1" = "# groundwork-gh-owner-wrapper" ] || [ "$l2" = "# groundwork-gh-owner-wrapper" ]
+}
+
 check_path "$file" 1
 if [ -n "$wrapper_dir" ]; then
   check_path "$wrapper_dir" 64
   wrapper_target=$wrapper_dir/gh
   if [ -e "$wrapper_target" ] || [ -L "$wrapper_target" ]; then
-    if [ -L "$wrapper_target" ] || ! grep -q '^# groundwork-gh-owner-wrapper$' "$wrapper_target" 2>/dev/null; then
+    if [ -L "$wrapper_target" ] || ! is_gh_wrapper "$wrapper_target"; then
       die "refusing to overwrite existing non-Groundwork file: $wrapper_target" 1
     fi
   fi
 fi
 gh=$("$here/owner-credential-helper.sh" gh-path) || die "gh not found; install it or set GROUNDWORK_GH"
-if [ -n "$wrapper_target" ] && [ -e "$wrapper_target" ] && [ "$gh" -ef "$wrapper_target" ]; then
-  gh=
-  rest=${PATH:-}
-  while [ -n "$rest" ]; do
-    case "$rest" in
-      *:*) pdir=${rest%%:*}; rest=${rest#*:} ;;
-      *)   pdir=$rest; rest= ;;
-    esac
-    [ -n "$pdir" ] || continue
-    cand="$pdir/gh"
-    if [ ! -d "$cand" ] && [ -x "$cand" ] && ! [ "$cand" -ef "$wrapper_target" ]; then
-      gh=$cand
-      break
-    fi
-  done
-  [ -n "$gh" ] || die "real gh not found (only wrapper at $wrapper_target); install gh or set GROUNDWORK_GH"
-fi
 check_path "$gh" 1
 
 changed=0
@@ -126,10 +121,11 @@ take_lock() {
   fi
 }
 
-# stage_replace TARGET: compare $tmp against TARGET; rename atomically if different.
+# stage_replace TARGET: compare $tmp against TARGET (and require TARGET to be
+# executable when $tmp is); rename atomically if different.
 stage_replace() {
   local t=$tmp
-  if cmp -s "$t" "$1"; then
+  if cmp -s "$t" "$1" && { [ ! -x "$t" ] || [ -x "$1" ]; }; then
     rm -f "$t"
     tmp=
   else

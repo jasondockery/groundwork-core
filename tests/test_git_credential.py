@@ -503,6 +503,7 @@ class GitCredentialTest(unittest.TestCase):
         for flag_args, expected_tok in (
             (["pr", "list", "-R", "SWORPS/sworps-mono"], "tok-jdocker8"),
             (["pr", "list", "-RSWORPS/sworps-mono"], "tok-jdocker8"),
+            (["pr", "list", "-R=SWORPS/sworps-mono"], "tok-jdocker8"),
             (["issue", "list", "--repo", "jasondockery/groundwork-core"], "tok-jasondockery"),
             (["issue", "list", "--repo=github.com/SWORPS/sworps-mono"], "tok-jdocker8"),
             (["repo", "view", "-R", "https://github.com/SWORPS/sworps-mono.git"], "tok-jdocker8"),
@@ -511,6 +512,49 @@ class GitCredentialTest(unittest.TestCase):
             res, rec = self._run_wrapper("gh", *flag_args, cwd=personal_ssh, env=wrap_env)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", expected_tok), flag_args)
+
+        # Value-taking flags consume their value so repo-like text is not parsed as -R/--repo.
+        for flag_args in (
+            ["pr", "create", "--title", "-R SWORPS/sworps-mono"],
+            ["pr", "create", "-b", "--repo=SWORPS/sworps-mono"],
+            ["pr", "comment", "-m", "-R=SWORPS/sworps-mono"],
+        ):
+            res, rec = self._run_wrapper("gh", *flag_args, cwd=personal_ssh, env=wrap_env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", "tok-jasondockery"), flag_args)
+
+        # GH_HOST and --hostname targeting non-github.com hosts pass through untouched.
+        for host in ("acme.ghe.com", "github.localhost"):
+            res, rec = self._run_wrapper("gh", "pr", "list", cwd=sworps_repo,
+                                         env=dict(wrap_env, GH_HOST=host))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(rec["GH_TOKEN_SET"], "", host)
+            for h_args in (["pr", "list", "--hostname", host], ["pr", "list", f"--hostname={host}"]):
+                res, rec = self._run_wrapper("gh", *h_args, cwd=sworps_repo, env=wrap_env)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(rec["GH_TOKEN_SET"], "", h_args)
+        # Case-insensitive github.com in GH_HOST / --hostname still routes normally.
+        res, rec = self._run_wrapper("gh", "pr", "list", cwd=sworps_repo,
+                                     env=dict(wrap_env, GH_HOST="GitHub.com"))
+        self.assertEqual(rec["GH_TOKEN_VAL"], "tok-jdocker8")
+        res, rec = self._run_wrapper("gh", "pr", "list", "--hostname", "GitHub.com",
+                                     cwd=sworps_repo, env=wrap_env)
+        self.assertEqual(rec["GH_TOKEN_VAL"], "tok-jdocker8")
+
+        # GH_REPO precedence: -R/--repo > GH_REPO > local origin remote.
+        res, rec = self._run_wrapper("gh", "pr", "list", cwd=personal_ssh,
+                                     env=dict(wrap_env, GH_REPO="SWORPS/sworps-mono"))
+        self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", "tok-jdocker8"))
+        # Unmapped or non-github.com GH_REPO passes through (never falls back to origin).
+        for bad_gh_repo in ("other-org/lib", "acme.ghe.com/SWORPS/sworps-mono"):
+            res, rec = self._run_wrapper("gh", "pr", "list", cwd=sworps_repo,
+                                         env=dict(wrap_env, GH_REPO=bad_gh_repo))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(rec["GH_TOKEN_SET"], "", bad_gh_repo)
+        # Explicit -R wins over GH_REPO.
+        res, rec = self._run_wrapper("gh", "pr", "list", "-R", "jasondockery/groundwork-core",
+                                     cwd=sworps_repo, env=dict(wrap_env, GH_REPO="SWORPS/sworps-mono"))
+        self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", "tok-jasondockery"))
 
         # Explicit -R for unmapped owner or non-github.com host passes through (never falls back to origin).
         for flag_args in (
@@ -578,6 +622,58 @@ class GitCredentialTest(unittest.TestCase):
         (sym_dir / "gh").symlink_to(installed_wrapper)
         sym_env = dict(self.env, PATH=f"{sym_dir}:{wrap_dir}:{self.env['PATH']}")
         res, rec = self._run_wrapper("gh", "pr", "list", cwd=sworps_repo, env=sym_env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(rec["GH_TOKEN_VAL"], "tok-jdocker8")
+
+        # Two separate copies of the wrapper on PATH before real gh never exec each other.
+        copy2_dir = self.t / "wrap-bin-2"
+        copy2_dir.mkdir()
+        copy2 = copy2_dir / "gh"
+        copy2.write_bytes(WRAPPER.read_bytes())
+        copy2.chmod(0o755)
+        two_copy_env = dict(self.env, PATH=f"{copy2_dir}:{wrap_dir}:{self.env['PATH']}")
+        res, rec = self._run_wrapper("gh", "pr", "list", cwd=sworps_repo, env=two_copy_env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(rec["GH_TOKEN_VAL"], "tok-jdocker8")
+
+        # Rerunning setup WITHOUT --install-gh-wrapper while wrapper is earlier on PATH
+        # (and even when GROUNDWORK_GH / groundwork.ghPath points at a wrapper) still
+        # selects the real gh (and keeps mise shim precedence).
+        r_no_opt = self.run_(SETUP, "--map", "jasondockery=jasondockery",
+                             "--map", "SWORPS=jdocker8",
+                             env=dict(two_copy_env, GROUNDWORK_GH=str(copy2)))
+        self.assertEqual(r_no_opt.returncode, 0, r_no_opt.stdout + r_no_opt.stderr)
+        self.assertEqual(
+            self.git("config", "--file", self.owned, "--get-all", KEY).stdout.splitlines(),
+            ["", str(self.installed), f"!{self.gh} auth git-credential"],
+        )
+        self.git("config", "--global", "groundwork.ghPath", str(installed_wrapper))
+        mise_dir = self.t / ".local" / "share" / "mise" / "shims"
+        mise_dir.mkdir(parents=True)
+        mise_gh = mise_dir / "gh"
+        mise_gh.write_text(FAKE_GH)
+        mise_gh.chmod(0o755)
+        ghp = self.run_(HELPER, "gh-path", env=two_copy_env)
+        self.assertEqual(ghp.returncode, 0, ghp.stderr)
+        self.assertEqual(ghp.stdout.strip(), str(mise_gh))
+        self.git("config", "--global", "--unset", "groundwork.ghPath")
+        mise_gh.unlink()
+
+        # Non-executable wrapper and helper are repaired by setup (not skipped by cmp -s).
+        installed_wrapper.chmod(0o644)
+        self.installed.chmod(0o644)
+        r_repair = self.run_(SETUP, "--map", "jasondockery=jasondockery",
+                             "--map", "SWORPS=jdocker8", "--install-gh-wrapper", wrap_dir)
+        self.assertEqual(r_repair.returncode, 0, r_repair.stdout + r_repair.stderr)
+        self.assertEqual(installed_wrapper.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(self.installed.stat().st_mode & 0o777, 0o755)
+
+        # Scrubbed environment with HOME unset does not abort under set -u.
+        no_home_env = {k: v for k, v in wrap_env.items() if k != "HOME"}
+        ghp_no_home = self.run_(HELPER, "gh-path", env=no_home_env)
+        self.assertEqual(ghp_no_home.returncode, 0, ghp_no_home.stderr)
+        self.assertEqual(ghp_no_home.stdout.strip(), str(self.gh))
+        res, rec = self._run_wrapper(installed_wrapper, "pr", "list", cwd=sworps_repo, env=no_home_env)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(rec["GH_TOKEN_VAL"], "tok-jdocker8")
 
