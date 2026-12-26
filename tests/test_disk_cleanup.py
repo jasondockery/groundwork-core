@@ -1964,6 +1964,28 @@ class BoundedTest(Fixture):
         self.assertEqual(result.returncode, 125, result.stdout + result.stderr)
         self.assert_gone()
 
+    def test_ctrl_c_during_date_in_bounded_loop_exits_130(self):
+        real_date = shutil.which("date", path="/bin:/usr/bin")
+        real_sleep = shutil.which("sleep", path="/bin:/usr/bin")
+        self.hang_steps()
+        self.addCleanup(self.kill_recorded_pids)
+        in_date = self.state / "in-date"
+        self.write_tool("date", (
+            '#!/bin/bash\n'
+            'if [[ -f "$FAKE_STATE/hang.pids" ]]; then\n'
+            '  : >"$FAKE_STATE/in-date"\n'
+            f'  exec {real_sleep} 30\n'
+            'fi\n'
+            f'exec {real_date} "$@"\n'
+        ))
+        started = time.monotonic()
+        code, output = self.run_pty(interrupt_when=in_date.exists, timeout=15)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(code, 130, output)
+        self.assertIn("interrupted", output)
+        self.assertNotIn("may still be running", output)
+        self.assert_gone()
+
     def test_temporary_files_are_removed(self):
         self.run_steps()
         self.assertEqual(list(self.tmp.iterdir()), [])

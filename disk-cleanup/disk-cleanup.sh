@@ -650,11 +650,13 @@ dc_restore_traps() {
   if [[ -n "$3" ]]; then eval "$3"; else trap - TERM; fi
 }
 
-dc_bounded_fail_closed() { # child saved_hup saved_int saved_term
+dc_bounded_fail_closed() { # child saved_hup saved_int saved_term [signal_status]
+  local exit_status="${5:-0}"
+  [[ "$exit_status" -ne 0 ]] || exit_status=125
   trap '' HUP INT TERM
-  dc_stop_group "$1" || true
+  dc_stop_group "$1" || exit_status=125
   dc_restore_traps "$2" "$3" "$4"
-  exit 125
+  exit "$exit_status"
 }
 
 # Run argv in its own process group with a hard deadline, a heartbeat, and
@@ -690,7 +692,7 @@ dc_bounded() {
   [[ "$monitor" -eq 1 ]] || set +m
   started="$(date +%s 2>/dev/null)" || started=""
   if [[ ! "$started" =~ ^[0-9]+$ ]]; then
-    dc_bounded_fail_closed "$child" "$saved_hup" "$saved_int" "$saved_term"
+    dc_bounded_fail_closed "$child" "$saved_hup" "$saved_int" "$saved_term" "$signal_status"
   fi
   beat=$((started + DC_HEARTBEAT_SECONDS))
   while :; do
@@ -698,13 +700,13 @@ dc_bounded() {
       leader_status=0
       dc_leader_running "$child" || leader_status=$?
       if [[ "$leader_status" -eq 2 ]]; then
-        dc_bounded_fail_closed "$child" "$saved_hup" "$saved_int" "$saved_term"
+        dc_bounded_fail_closed "$child" "$saved_hup" "$saved_int" "$saved_term" "$signal_status"
       elif [[ "$leader_status" -ne 0 ]]; then
         leader_gone=1
         gone_at="$(date +%s 2>/dev/null)" || gone_at=""
         wait "$child" 2>/dev/null || status=$?
         if [[ ! "$gone_at" =~ ^[0-9]+$ ]]; then
-          dc_bounded_fail_closed "$child" "$saved_hup" "$saved_int" "$saved_term"
+          dc_bounded_fail_closed "$child" "$saved_hup" "$saved_int" "$saved_term" "$signal_status"
         fi
       fi
     fi
@@ -713,13 +715,10 @@ dc_bounded() {
     fi
     now="$(date +%s 2>/dev/null)" || now=""
     if [[ ! "$now" =~ ^[0-9]+$ ]]; then
-      dc_bounded_fail_closed "$child" "$saved_hup" "$saved_int" "$saved_term"
+      dc_bounded_fail_closed "$child" "$saved_hup" "$saved_int" "$saved_term" "$signal_status"
     fi
     if [[ "$signal_status" -ne 0 ]]; then
-      trap '' HUP INT TERM
-      dc_stop_group "$child" || signal_status=125
-      dc_restore_traps "$saved_hup" "$saved_int" "$saved_term"
-      exit "$signal_status"
+      dc_bounded_fail_closed "$child" "$saved_hup" "$saved_int" "$saved_term" "$signal_status"
     fi
     if [[ "$now" -gt $((started + seconds)) ]]; then
       echo "    $label passed its ${seconds}s limit, so it was stopped." >&2
@@ -751,7 +750,7 @@ dc_bounded() {
       if [[ "$signal_status" -ne 0 ]]; then
         continue
       fi
-      dc_bounded_fail_closed "$child" "$saved_hup" "$saved_int" "$saved_term"
+      dc_bounded_fail_closed "$child" "$saved_hup" "$saved_int" "$saved_term" "$signal_status"
     fi
     case "$pause" in
       0.01) pause=0.03 ;;
