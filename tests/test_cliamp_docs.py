@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Contract checks for the cliamp provider pages and the indexes that point at them.
+"""Contract checks for the cliamp v3 pages and the indexes that point at them.
 
-Protects: a missing index link, an em dash in the new pages, and a contract
-that drops the reviewed cliamp version, the exit codes, or the LibriVox counts.
+Protects: a missing index link, an em dash in the cliamp pages, accidental
+re-introduction of dead v2 defaults or YouTube sign-in config, and a contract
+that drops the reviewed cliamp versions, login-free yt-dlp guidance, or
+LibriVox counts.
 
 Run from the repo root:
 
@@ -17,10 +19,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-NEW_PAGES = (
+CLIAMP_PAGES = (
     ROOT / "cliamp" / "README.md",
-    ROOT / "cliamp" / "apply-defaults.sh",
-    ROOT / "cliamp" / "defaults.toml",
     ROOT / "docs" / "cliamp.md",
     ROOT / "docs" / "decisions" / "cliamp-provider-defaults.md",
 )
@@ -43,26 +43,32 @@ def _links(text: str, source: Path) -> list[Path]:
 
 
 class CliampDocsTests(unittest.TestCase):
-    def test_new_pages_have_no_dash_separators(self):
-        for path in NEW_PAGES:
+    def test_cliamp_pages_have_no_dash_separators(self):
+        for path in CLIAMP_PAGES:
             text = path.read_text(encoding="utf-8")
             self.assertNotIn("\u2014", text, path.name)
             self.assertNotIn("\u2013", text, path.name)
-        # `rm --` in the helper is the end-of-options marker, not prose.
-        for path in NEW_PAGES:
-            if path.suffix == ".sh":
-                continue
-            self.assertNotIn(" -- ", path.read_text(encoding="utf-8"), path.name)
+            self.assertNotIn(" -- ", text, path.name)
+
+    def test_dead_v2_defaults_and_helper_are_removed(self):
+        self.assertFalse((ROOT / "cliamp" / "defaults.toml").exists())
+        self.assertFalse((ROOT / "cliamp" / "apply-defaults.sh").exists())
+        cliamp_files = sorted(
+            p.name for p in (ROOT / "cliamp").iterdir() if not p.name.startswith(".")
+        )
+        self.assertEqual(cliamp_files, ["README.md"])
 
     def test_indexes_point_at_the_contract(self):
         agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("`cliamp/`", agents)
         self.assertIn("`docs/cliamp.md`", agents)
         self.assertIn("`docs/decisions/cliamp-provider-defaults.md`", agents)
+        self.assertIn("sets no cliamp provider config", agents)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("cliamp/README.md", readme)
         self.assertIn("docs/cliamp.md", readme)
         self.assertIn("docs/decisions/cliamp-provider-defaults.md", readme)
+        self.assertIn("sets no cliamp provider config", readme)
         docs_index = (ROOT / "docs" / "README.md").read_text(encoding="utf-8")
         self.assertIn("(cliamp.md)", docs_index)
         self.assertIn("(decisions/cliamp-provider-defaults.md)", docs_index)
@@ -71,7 +77,7 @@ class CliampDocsTests(unittest.TestCase):
             self.assertNotIn("\u2014", text, path.name)
             self.assertNotIn("\u2013", text, path.name)
 
-    def test_contract_records_the_review_and_the_helper(self):
+    def test_contract_records_v3_policy_and_login_free_youtube_rule(self):
         contract = (ROOT / "docs" / "cliamp.md").read_text(encoding="utf-8")
         decision = (ROOT / "docs" / "decisions" / "cliamp-provider-defaults.md").read_text(
             encoding="utf-8"
@@ -82,9 +88,15 @@ class CliampDocsTests(unittest.TestCase):
             self.assertIn("2026-11-09", text)
             self.assertIn("v3.1.0", text)
             self.assertIn("2026-12-25", text)
-            self.assertIn("0600", text)
-            self.assertIn("0700", text)
-            self.assertIn("78", text)
+            self.assertIn("2026-12-26", text)
+            self.assertIn("yt-dlp", text)
+            self.assertIn("ffmpeg", text)
+            self.assertIn("cliamp search", text)
+            self.assertIn("cliamp search-sc", text)
+            self.assertIn("cliamp plugins install", text)
+            self.assertIn("cookies_from", text)
+            self.assertIn("cookies_file", text)
+            self.assertIn("OAuth", text)
         for text in (contract, decision):
             self.assertIn("a8386f83cf0d3a0c71cda7b3cf1288eea1e3aaef", text)
             self.assertIn("a10f10f5f08225dd9b38bc88b64eb6b4b26215da", text)
@@ -92,20 +104,28 @@ class CliampDocsTests(unittest.TestCase):
             self.assertIn("librivox.org/rss/47", text)
             self.assertIn("128", text)
             self.assertIn("latest_releases", text)
-            self.assertIn("yt-dlp", text)
-            self.assertIn("ffmpeg", text)
-            self.assertIn("CLIAMP_CONFIG_DIR", text)
-            self.assertIn("%APPDATA%", text)
             self.assertIn("music.163.com", text)
             self.assertIn("Sign in to confirm you're not a bot", text)
             self.assertIn("[[station]]", text)
             self.assertIn("feed = true", text)
+        self.assertIn("CLIAMP_CONFIG_DIR", contract)
+        self.assertIn("%APPDATA%", contract)
         self.assertIn("Status: accepted", decision)
-        self.assertIn("bash 3.2", decision)
-        for path in (
-            ROOT / "docs" / "cliamp.md",
-            ROOT / "docs" / "decisions" / "cliamp-provider-defaults.md",
-            ROOT / "cliamp" / "README.md",
-        ):
+        for path in CLIAMP_PAGES:
             for target in _links(path.read_text(encoding="utf-8"), path):
                 self.assertTrue(target.is_file(), f"{path.name} -> {target}")
+
+    def test_no_toml_config_or_youtube_auth_settings_shipped(self):
+        for path in (ROOT / "cliamp").rglob("*.toml"):
+            self.fail(f"unexpected config file under cliamp/: {path.name}")
+        for path in CLIAMP_PAGES:
+            text = path.read_text(encoding="utf-8")
+            self.assertNotRegex(
+                text,
+                r"(?m)^\s*(cookies_from|cookies_file|oauth_client|client_secret)\s*=",
+                path.name,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,7 +1,0 @@
-# Opt-in upstream; search and browse need no account.
-[soundcloud]
-enabled = true
-
-# Opt-in upstream; public catalog browsing needs no account.
-[mixcloud]
-enabled = true

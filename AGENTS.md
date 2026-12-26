@@ -21,7 +21,7 @@ Read `README.md` and `AI_THESIS.md` before changing the shared pages.
 - Commit identity (no agent attribution, no alternate-account identity) has one contract in `docs/commit-identity.md` and a reference checker in `commit-guard/`. The denylist values live in a user-level file and never in this repo. Hook installation stays in the environment repos.
 - GitHub HTTPS credential routing by repository owner (the `ghaccount.<owner>` map and the credential helper chain, in a Groundwork-owned gitconfig) has one source in `git-credential/`. Environment installers call its setup and doctor scripts with their own owner map; they do not write a second helper.
 - Credential redaction for printed and recorded remote URLs has one contract in `docs/credential-redaction.md`, a reference `redact_url` and shared vectors in `redaction/`. Environment repos run the vectors against their own copy.
-- cliamp provider defaults have one source in `cliamp/`. The contract is `docs/cliamp.md`. The decision record is `docs/decisions/cliamp-provider-defaults.md`. Environment repos install cliamp and the runtime tools and run the helper. This repo does not.
+- cliamp guidance has one source in `docs/cliamp.md`, with the decision record in `docs/decisions/cliamp-provider-defaults.md` and a status note in `cliamp/`. Groundwork sets no cliamp provider config and does not install or trust cliamp plugins; environment repos install cliamp and the runtime tools (`yt-dlp`, `ffmpeg`). This repo does not.
 - Cross-machine clipboard copy/paste (`gw-clip push`/`pull` over Tailscale SSH) has one contract in `docs/clipboard.md` and a reference helper in `clipboard/`. Environment repos install `gw-clip` and OS clipboard packages.
 - Machine-layer resource watch (finding format, per-machine baseline and drift, report and notify path, observe-and-advise-only rule, and work-repo doctor contract) has one contract in `docs/resource-watch.md` and shared logic in `resource-watch/`. OS collectors, OS-specific fixes, and OS notification wrappers stay in the environment repos.
 - Machine disk cleanup has one contract in `docs/disk-cleanup.md` and one helper in `disk-cleanup/`, called in place from the `core` pin. The rules, never-touch list, thresholds, report, and dry run stay here. OS package managers, simulators, and service settings stay in the environment repos' steps files.
@@ -43,7 +43,7 @@ Read `README.md` and `AI_THESIS.md` before changing the shared pages.
 | `commit-guard/` | Reference commit-msg and pre-push checker plus denylist format. Environment repos wire it into hooks. |
 | `redaction/` | Reference `redact_url` helper and shared credential redaction vectors. See `redaction/README.md`. |
 | `git-credential/` | Owner-routing GitHub credential helper, idempotent HTTPS setup, and doctor check. See `git-credential/README.md`. |
-| `cliamp/` | Shared SoundCloud and Mixcloud defaults and the reference merge helper. See `cliamp/README.md`. |
+| `cliamp/` | Status note for cliamp v3 (Groundwork sets no provider config and ships no merge helper). See `cliamp/README.md`. |
 | `clipboard/` | Reference `gw-clip` helper for UTF-8 clipboard push/pull over Tailscale SSH. See `clipboard/README.md`. |
 | `resource-watch/` | Shared machine-layer resource watch logic (finding contract, baseline/drift, report/notify, work-repo doctor hook). See `resource-watch/README.md`. |
 | `disk-cleanup/` | Shared disk cleanup helper, never-touch list, thresholds, and test-run patterns. Environment repos call it in place. See `disk-cleanup/README.md`. |

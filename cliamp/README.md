@@ -1,52 +1,31 @@
-# cliamp provider defaults
+# cliamp defaults
 
-Data and one reference merge helper for the contract in
-[docs/cliamp.md](../docs/cliamp.md). The decision is
-[docs/decisions/cliamp-provider-defaults.md](../docs/decisions/cliamp-provider-defaults.md).
-Environment repos install cliamp, put the runtime tools on `PATH`, and run the
-helper. This directory installs nothing and does not choose a config path.
+Status note for the contract in [docs/cliamp.md](../docs/cliamp.md) and the
+decision in [docs/decisions/cliamp-provider-defaults.md](../docs/decisions/cliamp-provider-defaults.md).
 
-Reviewed against cliamp v2.4.0 on 2026-11-09 and rechecked against cliamp v3.1.0
-on 2026-12-25. The decision record names the commits, upstream pages read, and
-the cliamp v3.x Wasm plugin shift for SoundCloud and Mixcloud.
+Reviewed against cliamp v2.4.0 on 2026-11-09, rechecked against cliamp v3.1.0
+on 2026-12-25, and updated on 2026-12-26 (Option A).
 
-## defaults.toml
+## No Groundwork config shipped
 
-Two opt-in settings. Each line above a table is the reason for that setting.
+Groundwork sets no cliamp provider config and ships no `defaults.toml` or
+config-merge helper.
 
-| Table | Key | Value | Reason |
-| --- | --- | --- | --- |
-| `soundcloud` | `enabled` | `true` | Opt-in upstream. Search and browse need no account. |
-| `mixcloud` | `enabled` | `true` | Opt-in upstream. Public catalog browsing needs no account. |
+Starting in cliamp v3.0, upstream moved SoundCloud, Mixcloud, and YouTube Music
+into standalone WebAssembly plugins and ignores legacy `[soundcloud]` and
+`[mixcloud]` sections in `config.toml`. Because no setting differs from
+upstream defaults anymore, the v2 defaults (`defaults.toml`) and merge helper
+(`apply-defaults.sh`) were removed.
 
-No other key belongs in this file.
+- YouTube, SoundCloud, and Mixcloud work login-free through `yt-dlp`:
+  `cliamp search`, `cliamp search-sc`, and direct URLs (`ffmpeg` is also needed
+  for Mixcloud playback).
+- Native provider plugins (`cliamp/provider-soundcloud`,
+  `cliamp/provider-mixcloud`, `cliamp/provider-ytmusic`) are optional and
+  installed manually by the user with `cliamp plugins install`. Groundwork does
+  not install or trust plugins.
+- Strict login-free YouTube rule: Groundwork never adds YouTube sign-in,
+  browser cookies (`cookies_from`), `cookies_file`, or OAuth.
 
-## apply-defaults.sh
-
-Adds keys that are missing from a cliamp config. Both paths are required. The
-command does not read `HOME` or `XDG_CONFIG_HOME`.
-
-```bash
-core/cliamp/apply-defaults.sh \
-  --config "$CLIAMP_CONFIG_FILE" \
-  --defaults core/cliamp/defaults.toml
-```
-
-| Exit | Meaning |
-| --- | --- |
-| 0 | The config was created, updated, or already complete, or `cliamp` is not on `PATH`. |
-| 64 | The arguments are invalid. Stop the setup run. |
-| 78 | The config was left byte for byte unchanged. Merging that shape is not safe. Warn and continue. |
-| 1 | Another error, such as a bad defaults file or a failed write. Stop the setup run. |
-
-`--help` and `-h` print usage on standard output and exit 0, even when other
-arguments are present. They read no files. Every other message goes to standard
-error.
-
-When `cliamp` is not on `PATH`, the command changes nothing and exits 0. A
-defaults file that this helper cannot read still exits 1, including when
-`cliamp` is absent.
-
-A new config file is mode `0600`. A directory this command creates is mode
-`0700`. An existing file keeps its mode. A symbolic link is left unchanged
-(exit 78). A second run that has nothing to add does not rewrite the file.
+Environment repos install `cliamp`, `yt-dlp`, and `ffmpeg`. This directory
+installs nothing and does not write into a home directory.
