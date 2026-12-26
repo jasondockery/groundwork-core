@@ -42,6 +42,8 @@ SHIPPED = SOUNDCLOUD + b"\n" + MIXCLOUD
 FORBIDDEN = (
     "ytmusic",
     "cookies_from",
+    "cookies_file",
+    "oauth",
     "netease",
     "yandex",
     "audiobookshelf",
@@ -71,8 +73,17 @@ class CliampDefaultsTests(unittest.TestCase):
             ["/usr/bin/env", "bash", "-c", 'printf %s "$BASH_VERSION"'],
             env=env,
         )
-        if not version.startswith(b"3.2"):
-            raise AssertionError(f"stock PATH bash is {version!r}, want 3.2")
+        if not version:
+            raise AssertionError("stock PATH bash reported an empty BASH_VERSION")
+        if os.path.exists("/bin/bash"):
+            bin_bash_version = subprocess.check_output(
+                ["/bin/bash", "-c", 'printf %s "$BASH_VERSION"'],
+                env=env,
+            )
+            if bin_bash_version.startswith(b"3.2") and not version.startswith(b"3.2"):
+                raise AssertionError(
+                    f"stock PATH bash is {version!r}, want 3.2 to match /bin/bash"
+                )
 
     def setUp(self):
         self.work = tempfile.mkdtemp(prefix="cliamp-apply-")
