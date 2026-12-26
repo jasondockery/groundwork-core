@@ -74,6 +74,33 @@ github_https_path() {
   case "$rest" in */*) printf '%s\n' "$rest"; return 0 ;; *) return 1 ;; esac
 }
 
+# _probe_filter EXPECTED_ACCOUNT NONCE: reads `git credential fill` stdout,
+# checks the exact (username, nonce) pair without storing any real password,
+# and emits one __probe:* status line. Kept out of $(...) for bash 3.2.
+_probe_filter() {
+  local expected=$1 nonce=$2 line u="" u_seen=0 p_ok=0
+  while IFS= read -r line; do
+    case "$line" in
+      username=*)
+        u_seen=1
+        if safe_user "${line#username=}"; then u=${line#username=}; else u=; fi
+        ;;
+      "password=$nonce")
+        p_ok=1
+        ;;
+    esac
+  done
+  if [ "$u_seen" = 1 ] && [ "$u" = "$expected" ] && [ "$p_ok" = 1 ]; then
+    echo "__probe:ok"
+  elif [ "$u_seen" = 1 ] && [ "$u" = "$expected" ]; then
+    printf '__probe:fallback %s\n' "$u"
+  elif [ "$u_seen" = 1 ] && [ -n "$u" ]; then
+    printf '__probe:user %s\n' "$u"
+  elif [ "$u_seen" = 1 ]; then
+    echo "__probe:redacted"
+  fi
+}
+
 # probe DIR PATH EXPECTED_ACCOUNT: asks git itself which helper and account it
 # uses for PATH on https://github.com, from DIR (or outside any repository when
 # DIR is empty), using a per-call nonce via GROUNDWORK_CREDENTIAL_PROBE so the
@@ -92,29 +119,7 @@ probe() {
            GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=true GCM_INTERACTIVE=never \
            GROUNDWORK_CREDENTIAL_PROBE="$nonce" \
            git credential fill 2>&3) \
-      | {
-          u="" u_seen=0 p_ok=0
-          while IFS= read -r line; do
-            case "$line" in
-              username=*)
-                u_seen=1
-                if safe_user "${line#username=}"; then u=${line#username=}; else u=; fi
-                ;;
-              "password=$nonce")
-                p_ok=1
-                ;;
-            esac
-          done
-          if [ "$u_seen" = 1 ] && [ "$u" = "$expected" ] && [ "$p_ok" = 1 ]; then
-            echo "__probe:ok"
-          elif [ "$u_seen" = 1 ] && [ "$u" = "$expected" ]; then
-            printf '__probe:fallback %s\n' "$u"
-          elif [ "$u_seen" = 1 ] && [ -n "$u" ]; then
-            printf '__probe:user %s\n' "$u"
-          elif [ "$u_seen" = 1 ]; then
-            echo "__probe:redacted"
-          fi
-        }
+      | _probe_filter "$expected" "$nonce"
   } 3>&1 )
   case $'\n'"$out"$'\n' in
     *$'\n__probe:ok\n'*) echo ok ;;

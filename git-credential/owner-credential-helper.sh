@@ -38,7 +38,7 @@ refuse() {
 }
 
 get() {
-  local line protocol="" host="" path="" owner account gh token
+  local LC_ALL=C line protocol="" host="" path="" owner account gh token
   while IFS= read -r line; do
     [ -n "$line" ] || break
     case "$line" in
