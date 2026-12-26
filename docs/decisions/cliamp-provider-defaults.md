@@ -1,37 +1,37 @@
 # Decision: cliamp provider defaults
 
 Status: accepted
-Date: 2026-11-09
+Date: 2026-11-09 (updated 2026-12-26 for cliamp v3.x)
 Issue: [groundwork-core#65](https://github.com/jasondockery/groundwork-core/issues/65)
 
-The operational contract is [cliamp provider defaults](../cliamp.md). The data and the reference helper are [`cliamp/`](../../cliamp/README.md). This page records why those two settings exist.
+The operational contract is [cliamp provider defaults](../cliamp.md). The directory status note is [`cliamp/`](../../cliamp/README.md). This page records why Groundwork ships no cliamp provider config in cliamp v3.x.
 
 Reviewed on 2026-11-09 against cliamp v2.4.0. The tag `v2.4.0` is tag object `da38723b2a49a50c394929352943a51e8c75f619` and peels to commit `a8386f83cf0d3a0c71cda7b3cf1288eea1e3aaef` (committed 2026-11-05). Pages read at that commit: `docs/configuration.md`, `docs/soundcloud.md`, `docs/mixcloud.md`, `docs/yt-dlp.md`, `docs/youtube-music.md`, `docs/podcasts.md`, `docs/radio.md`, `docs/playlists.md`, `docs/netease.md`, `docs/yandex.md`, and `docs/audiobookshelf.md`.
 
-Rechecked on 2026-12-25 against cliamp v3.1.0. The tag `v3.1.0` is tag object `ca28657a27b9fe154625a2c4ebab4864c2e4c350` and peels to commit `a10f10f5f08225dd9b38bc88b64eb6b4b26215da` (tagged 2026-12-20). Pages read at that tag: `docs/upgrading-to-v3.md`, `docs/providers.md`, `docs/soundcloud.md`, `docs/mixcloud.md`, `docs/youtube-music.md`, `docs/yt-dlp.md`, and `docs/configuration.md`, plus the `cliamp/provider-soundcloud` and `cliamp/provider-mixcloud` READMEs. In cliamp v3.0 and v3.1.0, SoundCloud, Mixcloud, and YouTube Music moved to standalone WebAssembly plugins, legacy `[soundcloud]` and `[mixcloud]` sections are silently ignored, and plugin settings live under `[plugins.soundcloud]` and `[plugins.mixcloud]` after `cliamp plugins install` (which prompts to approve content and permissions). Direct links, public `yt-dlp` search, podcasts, radio, and config path resolution remain unchanged. Because issue #65 scopes `defaults.toml` to `[soundcloud] enabled = true` and `[mixcloud] enabled = true`, those two keys remain here while a v3 plugin follow-up is decided.
+Rechecked on 2026-12-25 against cliamp v3.1.0. The tag `v3.1.0` is tag object `ca28657a27b9fe154625a2c4ebab4864c2e4c350` and peels to commit `a10f10f5f08225dd9b38bc88b64eb6b4b26215da` (tagged 2026-12-20). Pages read at that tag: `docs/upgrading-to-v3.md`, `docs/providers.md`, `docs/soundcloud.md`, `docs/mixcloud.md`, `docs/youtube-music.md`, `docs/yt-dlp.md`, and `docs/configuration.md`, plus the `cliamp/provider-soundcloud` and `cliamp/provider-mixcloud` READMEs.
 
-A later cliamp release needs a new review when it changes an opt-in rule, the config directory search order, or what YouTube requires for sign-in.
+A later cliamp release needs a new review when it changes login-free `yt-dlp` support, the config directory search order, or what YouTube requires for sign-in.
 
-## Settings
+## Decision (Option A, 2026-12-26)
 
-| Setting | Value | Reason |
-| --- | --- | --- |
-| `[soundcloud] enabled` | `true` | Opt-in upstream. Search and browse need no account. |
-| `[mixcloud] enabled` | `true` | Opt-in upstream. Public catalog browsing needs no account. |
+In v0.14.0 (PR #73), Groundwork shipped `cliamp/defaults.toml` (`[soundcloud] enabled = true`, `[mixcloud] enabled = true`) and a bash merge helper (`cliamp/apply-defaults.sh`) against cliamp v2.4.0.
 
-SoundCloud is off unless `enabled = true`. That flag turns on in-app search and the genre browse list. URL playback already works while the provider is off, and it needs `yt-dlp`. Private tracks and SoundCloud Go+ need `cookies_from`. This default does not set `cookies_from` or `user`.
+Starting in cliamp v3.0 (verified in v3.1.0), SoundCloud, Mixcloud, and YouTube Music moved out of core into standalone WebAssembly plugins (`cliamp/provider-soundcloud`, `cliamp/provider-mixcloud`, `cliamp/provider-ytmusic`). Legacy `[soundcloud]` and `[mixcloud]` sections in `config.toml` are silently ignored. Plugin settings are read from `[plugins.soundcloud]` and `[plugins.mixcloud]` only after `cliamp plugins install`, which prompts the user to review and approve plugin content and permissions.
 
-Mixcloud is off unless `enabled = true`. Public discovery (recent releases, popular shows, browsing, and search) needs no account. Playback needs `yt-dlp` and `ffmpeg`. A direct show URL already plays while the provider is off. This default does not set `username`, `access_token`, `cookies_from`, or `styles`.
+On 2026-12-26, the owner chose Option A:
+
+- Remove the dead v2 defaults (`cliamp/defaults.toml`) and the now-unused merge helper (`cliamp/apply-defaults.sh`).
+- Set no cliamp provider config from Groundwork. Any config Groundwork ships must list only settings that differ from upstream defaults, each with a stated reason; nothing differs now.
+- Rely on login-free `yt-dlp` search and direct links for YouTube, SoundCloud, and Mixcloud (`cliamp search`, `cliamp search-sc`, direct URLs, plus `ffmpeg` for Mixcloud playback).
+- Do not install, enable, or trust cliamp Wasm plugins from Groundwork. Users who want the native SoundCloud or Mixcloud plugins can run `cliamp plugins install` manually and review plugin permissions themselves.
 
 ## YouTube stays login-free
 
-`cliamp search` and playing a YouTube URL use yt-dlp. They do not need the YouTube or YouTube Music provider. A 24/7 live stream can be a `[[station]]` in the person's own `radios.toml`. This repo does not ship that file. It is the person's file, and stream URLs rot.
+`cliamp search`, `cliamp search-sc`, and playing a YouTube, SoundCloud, or Mixcloud URL use `yt-dlp`. They do not need any native provider plugin or account. A 24/7 live stream can be a `[[station]]` in the person's own `radios.toml`. This repo does not ship that file. It is the person's file, and stream URLs rot.
 
-YouTube and YouTube Music stay off because browsing those libraries needs a sign-in. Upstream offers browser cookies or Google OAuth, and it stores OAuth tokens in `ytmusic_credentials.json`. The owner does not want to sign in to YouTube. There is no `cookies_from` and no OAuth client.
+YouTube and YouTube Music stay off because browsing personal libraries needs a sign-in. In cliamp v3.1.0, `cliamp/provider-ytmusic` exposes `cookies_from` and Google Desktop OAuth (`client_id` and `client_secret`), storing secrets in a per-plugin credential store (legacy v2.5 `ytmusic_credentials.json` is ignored). The owner does not want to sign in to YouTube. Groundwork never adds YouTube sign-in, browser cookies (`cookies_from`), `cookies_file`, or OAuth anywhere.
 
-YouTube Music uses the section rule: the `[ytmusic]` header alone turns the provider on, and `enabled = false` turns it off. Omitting the section is required. Shipping `enabled = false` would still leave a header that turns the provider on if that line is later removed.
-
-Anonymous playback can still be blocked. yt-dlp reports `Sign in to confirm you're not a bot`. That limit is accepted. This default does not add cookies to get past it.
+Anonymous playback can still be blocked. `yt-dlp` reports `Sign in to confirm you're not a bot`. That limit is accepted. Groundwork does not add cookies or OAuth to get past it.
 
 ## Podcasts, radio, and LibriVox
 
@@ -50,27 +50,14 @@ A book feed works as `cliamp <url>`, as a Podcasts `/` search of the RSS URL plu
 
 | Candidate | Upstream requirement | Decision |
 | --- | --- | --- |
-| NetEase | A browser session at music.163.com. `cookies_from` or a Netscape `cookies_file`. `cliamp setup` is the usual path. | Omit. It needs a sign-in. |
-| Yandex | A personal OAuth token in `token`. | Omit. It needs a token. |
-| Audiobookshelf | A self-hosted server URL plus an API token, or a username and password. | Omit. There is no shared server. |
+| Native Wasm plugins (`provider-soundcloud`, `provider-mixcloud`, `provider-ytmusic`) | `cliamp plugins install` with interactive permission approval and `[plugins.*]` config. | Omit. Optional manual user install; Groundwork never installs or trusts plugins. |
+| NetEase (`cliamp/provider-netease`) | Standalone Wasm plugin; `[plugins.netease]` uses `user_id` and `cookies_from` (does not read `cookies_file`). | Omit. Optional manual plugin install. |
+| Yandex (`cliamp/provider-yandex`) | Standalone Wasm plugin; requires a personal OAuth `token` in the plugin credential store (`cliamp setup yandex`). | Omit. It needs a plugin and a personal token. |
+| Audiobookshelf (`cliamp/provider-audiobookshelf`) | Standalone Wasm plugin for a self-hosted server; requires `url` plus `token` or `user` and `password` (and `allowed_private_addresses` for a local server). | Omit. There is no shared server. |
 | `[podcast]` options | Podcasts are always registered. `country` defaults to `"us"`. | Omit. The default is already the chart we want. |
 | `[radio] country` | Unset means cliamp asks once before reading a country from the timezone and locale. | Omit. Do not answer that question from this repo. |
 | Audio settings | `sample_rate`, `buffer_ms`, `resample_quality`, `bit_depth` have upstream defaults. | Omit. No audio change was requested. |
 
-## Helper
+## Why the merge helper was removed
 
-One bash script is the merge. Environment repos call it. They do not copy the merge. The script has no Python, because it has to run on stock macOS bash 3.2 and on a minimal WSL install. The tests use the repo's Python unittest runner. The script does not use the network and does not use sudo. It does not install cliamp.
-
-The caller passes `--config` and `--defaults`. The script does not look at `HOME`, `XDG_CONFIG_HOME`, or `CLIAMP_CONFIG_DIR`. Windows-native `%APPDATA%\cliamp\config.toml` and WSL `~/.config/cliamp/config.toml` are different files, and the caller chooses which one.
-
-A new file is mode `0600`. A directory the script creates is mode `0700`. The config file is where tokens would be stored later, so a new file is not world-readable. An existing file or directory keeps its mode.
-
-Writes are a temporary file in the same directory, then `rename`. The temporary file is removed on every exit path. If nothing is missing, the script does not rewrite the file.
-
-A symbolic link fails closed (exit 78). The script does not write through the link and does not replace the link with a regular file. `mv` onto the link would replace it. Following the link can write outside the directory the caller named.
-
-Exit 78 is the distinct code for "left the file byte for byte unchanged". A setup run can warn and continue. Exit 64 (bad arguments) and exit 1 (bad defaults, or a failed write) should stop that run. Exit 0 covers created, updated, already complete, and cliamp missing from `PATH`.
-
-The script does not call `cliamp setup`. Upstream says the wizard drops the comment at the end of a key line that it rewrites, and the wizard configures providers this default is leaving out.
-
-Dotted keys and a `[soundcloud]` header for the same table are invalid TOML, so that file fails closed. A root dotted key, or a `[soundcloud.likes]` subtable with no parent header, is updated with `soundcloud.enabled = true` in front of the first header. Appending a `[soundcloud]` header after dotted keys would redeclare the table.
+The v2 merge helper (`cliamp/apply-defaults.sh`) existed only to merge `[soundcloud]` and `[mixcloud]` keys into `config.toml` without overwriting user edits. With those v2 sections dead in cliamp v3.0+ and no remaining settings to apply, keeping the helper would leave unused code in `groundwork-core`. If a future cliamp setting genuinely needs to differ from upstream defaults, a merge helper can be reintroduced with a new decision record.
