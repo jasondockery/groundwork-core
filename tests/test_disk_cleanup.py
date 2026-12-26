@@ -168,19 +168,37 @@ class Fixture(unittest.TestCase):
         self.assertTrue((self.home / ".npm/_cacache/blob").exists())
         self.assertTrue((self.home / ".Trash/old-report.pdf").exists())
 
+    @staticmethod
+    def _kill_process_group(pid):
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
     def run_script(self, *args, env=None, stdin=subprocess.DEVNULL, timeout=60):
         merged = dict(self.env, **(env or {}))
-        return subprocess.run(
+        process = subprocess.Popen(
             [str(SCRIPT), *args],
             env=merged,
             stdin=stdin,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
+            start_new_session=True,
         )
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            self._kill_process_group(process.pid)
+            process.kill()
+            process.communicate()
+            raise
+        finally:
+            self._kill_process_group(process.pid)
+        return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 
-    def run_steps(self, *args, env=None):
-        return self.run_script("run", "--steps", str(self.steps), *args, env=env)
+    def run_steps(self, *args, env=None, timeout=60):
+        return self.run_script("run", "--steps", str(self.steps), *args, env=env, timeout=timeout)
 
     def run_pty(self, *args, answers=(), env=None, timeout=60, interrupt_on=None, interrupt_when=None, before_answer=None):
         """Drive the prompts on a real terminal. Returns (exit status, output)."""
@@ -193,6 +211,8 @@ class Fixture(unittest.TestCase):
         answered = 0
         interrupted = False
         deadline = time.monotonic() + timeout
+        status = None
+        master_closed = False
         try:
             while time.monotonic() < deadline:
                 ready, _, _ = select.select([master], [], [], 0.2)
@@ -218,11 +238,20 @@ class Fixture(unittest.TestCase):
                     interrupted = True
                     os.write(master, b"\x03")
             else:
-                os.kill(pid, signal.SIGKILL)
+                self._kill_process_group(pid)
                 self.fail(f"timed out; output so far: {output!r}")
-        finally:
             os.close(master)
-        _, status = os.waitpid(pid, 0)
+            master_closed = True
+            _, status = os.waitpid(pid, 0)
+        finally:
+            if not master_closed:
+                os.close(master)
+            self._kill_process_group(pid)
+            if status is None:
+                try:
+                    os.waitpid(pid, 0)
+                except ChildProcessError:
+                    pass
         code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
         return code, output.decode(errors="replace").replace("\r\n", "\n")
 
@@ -1814,6 +1843,7 @@ class BoundedTest(Fixture):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                start_new_session=True,
                 preexec_fn=lambda s=signum: signal.signal(s, signal.SIG_DFL),
             )
             try:
@@ -1824,6 +1854,7 @@ class BoundedTest(Fixture):
                 process.send_signal(signum)
                 stdout, stderr = process.communicate(timeout=30)
             finally:
+                self._kill_process_group(process.pid)
                 if process.poll() is None:
                     process.kill()
                     process.communicate(timeout=5)
@@ -1870,6 +1901,89 @@ class BoundedTest(Fixture):
         self.assertEqual(result.returncode, 1)
         self.assertIn("left a background process", result.stdout + result.stderr)
         self.assertIn("Leaky: failed (exit 70)", result.stdout)
+        self.assert_gone()
+
+    def test_a_vanished_path_mid_run_exits_125_instead_of_spinning(self):
+        self.hang_steps()
+        self.addCleanup(self.kill_recorded_pids)
+        pids = self.state / "hang.pids"
+        process = subprocess.Popen(
+            [str(SCRIPT), "run", "--steps", str(self.steps)],
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 15
+            while not pids.exists():
+                self.assertLess(time.monotonic(), deadline, "hang step did not start in time")
+                time.sleep(0.05)
+            started = time.monotonic()
+            self.bin.rename(self.root / "bin-gone")
+            stdout, stderr = process.communicate(timeout=15)
+        finally:
+            self._kill_process_group(process.pid)
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=5)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(process.returncode, 125, stdout + stderr)
+        self.assert_gone()
+
+    def test_a_broken_date_or_sleep_in_bounded_loop_exits_125(self):
+        real_date = shutil.which("date", path="/bin:/usr/bin")
+        real_sleep = shutil.which("sleep", path="/bin:/usr/bin")
+        self.addCleanup(self.kill_recorded_pids)
+
+        self.hang_steps()
+        self.write_tool("date", (
+            '#!/bin/bash\n'
+            'if [[ -f "$FAKE_STATE/hang.pids" ]]; then echo "not-a-number"; exit 0; fi\n'
+            f'exec {real_date} "$@"\n'
+        ))
+        started = time.monotonic()
+        result = self.run_steps(timeout=15)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(result.returncode, 125, result.stdout + result.stderr)
+        self.assert_gone()
+
+        (self.bin / "date").unlink()
+        (self.bin / "date").symlink_to(real_date)
+        (self.state / "hang.pids").unlink(missing_ok=True)
+        self.write_tool("sleep", (
+            '#!/bin/bash\n'
+            'if [[ -f "$FAKE_STATE/hang.pids" && "${1:-}" != 300 ]]; then exit 127; fi\n'
+            f'exec {real_sleep} "$@"\n'
+        ))
+        started = time.monotonic()
+        result = self.run_steps(timeout=15)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(result.returncode, 125, result.stdout + result.stderr)
+        self.assert_gone()
+
+    def test_ctrl_c_during_date_in_bounded_loop_exits_130(self):
+        real_date = shutil.which("date", path="/bin:/usr/bin")
+        real_sleep = shutil.which("sleep", path="/bin:/usr/bin")
+        self.hang_steps()
+        self.addCleanup(self.kill_recorded_pids)
+        in_date = self.state / "in-date"
+        self.write_tool("date", (
+            '#!/bin/bash\n'
+            'if [[ -f "$FAKE_STATE/hang.pids" ]]; then\n'
+            '  : >"$FAKE_STATE/in-date"\n'
+            f'  exec {real_sleep} 30\n'
+            'fi\n'
+            f'exec {real_date} "$@"\n'
+        ))
+        started = time.monotonic()
+        code, output = self.run_pty(interrupt_when=in_date.exists, timeout=15)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(code, 130, output)
+        self.assertIn("interrupted", output)
+        self.assertNotIn("may still be running", output)
         self.assert_gone()
 
     def test_temporary_files_are_removed(self):
