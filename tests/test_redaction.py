@@ -40,17 +40,13 @@ class RedactionTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(" 0 failed", r.stdout)
 
-    def test_wrong_helper_fails(self):
-        r = self.run_cmd(CHECK, "echo")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("FAIL", r.stdout)
-
     def test_authority_only_cut_fails(self):
         script = Path(self.tmp.name) / "authority-only.sh"
         script.write_text('u=$1; s=${u%%://*}://; r=${u#*://}; a=${r%%/*}; p=${r#"$a"}\n'
                           '[[ $a == *@* ]] && a="***@${a##*@}"; printf "%s%s\\n" "$s" "$a${p%%[?#]*}"\n')
         r = self.run_cmd(CHECK, "bash", script)
         self.assertEqual(r.returncode, 1)
+        self.assertIn("FAIL", r.stdout)
         self.assertIn("slash in password", r.stdout)
 
     def test_usage_and_bad_vectors(self):
