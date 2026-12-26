@@ -36,6 +36,7 @@ Review the diff, then commit the new submodule pointer. Edit the shared pages he
   `.compass/check-projection.mjs`) and this repo's own documentation skills
 - `skel/`, project scaffolds
 - [`docs/ai-tools-and-remote-access.md`](docs/ai-tools-and-remote-access.md), shared T3 Code, Herdr, and Tailscale guidance
+- [`docs/rex.md`](docs/rex.md), shared Rex terminal multiplexer guidance, `~/.config/rex/init.lua` config contract, and per-OS install conventions
 - [`docs/local-models.md`](docs/local-models.md), shared evaluation and privacy guidance for optional local models
 - [`docs/tailscale.md`](docs/tailscale.md), the common tailnet security and connection guide referenced by each environment
 - [`docs/syncthing.md`](docs/syncthing.md), the shared-folder default (Syncthing over the tailnet, `~/Shared`, FreeTube's database files, an opt-in Obsidian vault) and [`docs/decisions/syncthing-shared-folders.md`](docs/decisions/syncthing-shared-folders.md), the decision record
@@ -44,6 +45,9 @@ Review the diff, then commit the new submodule pointer. Edit the shared pages he
 - [`docs/commit-identity.md`](docs/commit-identity.md), the no-agent-attribution and no-alternate-identity commit contract, with a reference checker in [`commit-guard/`](commit-guard/README.md). Environment repos install the hooks.
 - [`docs/credential-redaction.md`](docs/credential-redaction.md), how a printed remote URL hides credentials and why a record holds only `owner/repo`, with a reference helper and shared vectors in [`redaction/`](redaction/README.md).
 - [`git-credential/`](git-credential/README.md), HTTPS as the GitHub default with one gh account per repository owner: a credential helper, an idempotent setup script, and a doctor check. Environment repos call them.
+- [`docs/clipboard.md`](docs/clipboard.md), the `gw-clip` push/pull clipboard contract over Tailscale SSH (UTF-8 text, size cap, macOS and Wayland/Hyprland), with a reference helper in [`clipboard/`](clipboard/README.md).
+- [`docs/resource-watch.md`](docs/resource-watch.md), the machine-layer resource watch contract (finding format, per-machine baseline and drift, observe-and-advise-only rule, and work-repo doctor hook) with shared logic in [`resource-watch/`](resource-watch/README.md). Environment repos add OS collectors and OS-specific fixes.
+- [`docs/disk-cleanup.md`](docs/disk-cleanup.md), the shared rules for regular machine disk cleanup: what runs automatically, what asks first, what only reports, and the never-touch list, with the helper in [`disk-cleanup/`](disk-cleanup/README.md). Environment repos call it from `update-all` with their own commands.
 - [`docs/decisions/worktree-conventions.md`](docs/decisions/worktree-conventions.md), where manual agent worktrees live, how they are named, and how they are removed after merge
 - [`docs/migrating-from-groundwork.md`](docs/migrating-from-groundwork.md), migration for existing macOS, Linux, and Windows/WSL2 users while the old repo remains available
 

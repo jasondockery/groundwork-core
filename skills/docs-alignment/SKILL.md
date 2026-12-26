@@ -19,7 +19,7 @@ Read `AI_THESIS.md` first. It is the canonical north star. Do not copy its text 
 For every affected page, classify it:
 
 - **Workflow**: teaches how a human directs, supervises, verifies, or learns with agents.
-- **Interface**: teaches a chosen tool such as tmux, Neovim, Raycast, Anybox, VS Code, or a browser.
+- **Interface**: teaches a chosen tool such as tmux, Neovim, Raycast, VS Code, or a browser.
 - **Foundation**: teaches durable basics such as shell, Git, files, paths, testing, or security.
 - **Reference**: cheat sheet, command catalog, glossary, installed list, or troubleshooting.
 
