@@ -14,19 +14,46 @@ from pathlib import Path
 
 DIR = Path(__file__).resolve().parents[1] / "git-credential"
 HELPER = DIR / "owner-credential-helper.sh"
+WRAPPER = DIR / "gh-owner-wrapper.sh"
 SETUP = DIR / "setup-github-https.sh"
 CHECK = DIR / "check-github-https.sh"
 KEY = "credential.https://github.com.helper"
 DEAD = "http://127.0.0.1:9"
 
-# Fake gh: a token per -u account, `auth status` in gh's text form, and
+# Fake gh: a token per -u/--user account, `auth status` in gh's text form, and
 # git_protocol stored in a file. The first account in FAKE_GH_ACCOUNTS is active.
+# When FAKE_GH_RECORD is set, non-internal commands record their argv, stdin,
+# and whether GH_TOKEN/GITHUB_TOKEN were set (never real tokens, only fake test
+# fixtures) to FAKE_GH_RECORD.
 FAKE_GH = r"""#!/bin/sh
+record_call() {
+  [ -n "${FAKE_GH_RECORD:-}" ] || return 0
+  {
+    printf 'GH_TOKEN_SET=%s\n' "${GH_TOKEN:+1}"
+    printf 'GH_TOKEN_VAL=%s\n' "${GH_TOKEN:-}"
+    printf 'GITHUB_TOKEN_SET=%s\n' "${GITHUB_TOKEN:+1}"
+    printf 'GITHUB_TOKEN_VAL=%s\n' "${GITHUB_TOKEN:-}"
+    printf 'ARGC=%s\n' "$#"
+    i=1
+    for a in "$@"; do
+      printf 'ARG%d=%s\n' "$i" "$a"
+      i=$((i + 1))
+    done
+  } > "$FAKE_GH_RECORD"
+}
 case "$1 $2" in
   "auth token")
-    u=; while [ $# -gt 0 ]; do [ "$1" = -u ] && u=$2; shift; done
+    if [ -n "${FAKE_GH_RECORD_AUTH:-}" ]; then record_call "$@"; fi
+    u=; while [ $# -gt 0 ]; do
+      case "$1" in
+        -u|--user) u=$2; shift 2 ;;
+        --user=*) u=${1#--user=}; shift ;;
+        *) shift ;;
+      esac
+    done
     case " $FAKE_GH_ACCOUNTS " in *" $u "*) echo "tok-$u" ;; *) exit 1 ;; esac ;;
   "auth status")
+    if [ -n "${FAKE_GH_RECORD_AUTH:-}" ]; then record_call "$@"; fi
     for a in $FAKE_GH_ACCOUNTS; do echo "  ✓ Logged in to github.com account $a (keyring)"; done ;;
   "auth git-credential")
     [ "$3" = get ] || exit 0
@@ -37,7 +64,16 @@ case "$1 $2" in
     shift 2
     echo "$2" > "$FAKE_GH_STATE/proto"
     echo "$1=$2" >> "$FAKE_GH_STATE/config-set.log" ;;
-  *) exit 2 ;;
+  "auth login"|"auth switch")
+    record_call "$@" ;;
+  *)
+    if [ -n "${FAKE_GH_RECORD:-}" ]; then
+      record_call "$@"
+      if [ -n "${FAKE_GH_ECHO_STDIN:-}" ]; then cat; fi
+      if [ -n "${FAKE_GH_STDERR:-}" ]; then printf '%s\n' "$FAKE_GH_STDERR" >&2; fi
+      exit "${FAKE_GH_EXIT:-0}"
+    fi
+    exit 2 ;;
 esac
 """
 
@@ -350,11 +386,211 @@ class GitCredentialTest(unittest.TestCase):
     def test_setup_rejects_bad_input(self):
         for args in (["--map", "1x=y"], ["--map", "a=b;c"], ["--map", "a=b", "--map", "A=c"],
                      ["--helper", "/p/a b"], ["--helper", "rel/helper.sh"],
+                     ["--install-gh-wrapper", "rel/bin"], ["--install-gh-wrapper", "/p/a b"],
                      ["--file", "/tmp/x"], ["--ssh-alias", "x"]):
             r = self.run_(SETUP, *args)
             self.assertEqual(r.returncode, 64, args)
             for f in (self.gitconfig, self.owned, self.installed):
                 self.assertFalse(f.exists(), (args, f))
+
+    def test_doctor_checks_each_repo_against_its_own_owner(self):
+        # Multi-owner machine: jasondockery + SWORPS + jdocker8.
+        self.env["FAKE_GH_ACCOUNTS"] = "jasondockery jdocker8"
+        r = self.run_(SETUP, "--map", "jasondockery=jasondockery",
+                      "--map", "SWORPS=jdocker8", "--map", "jdocker8=jdocker8")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        sworps_https = self.repo("sworps-mono", "https://github.com/SWORPS/sworps-mono.git")
+        personal_https = self.repo("groundwork-core", "https://github.com/jasondockery/groundwork-core.git")
+        sworps_ssh = self.repo("sworps-ssh", "git@github.com:SWORPS/infra.git")
+        sworps_ssh_url = self.repo("sworps-ssh-url", "ssh://git@github.com:22/SWORPS/ops.git")
+        multi_remote = self.repo("multi-remote", "https://github.com/SWORPS/app.git")
+        self.git("-C", multi_remote, "remote", "add", "upstream", "https://github.com/jasondockery/app.git")
+        unmapped = self.repo("third-party", "https://github.com/some-unmapped-org/lib.git")
+        gitlab_only = self.repo("gitlab-only", "https://gitlab.com/some-org/app.git")
+        no_remote = self.t / "code" / "no-remote"
+        self.git("init", "-q", no_remote)
+
+        # Every mapped owner is still probed outside any repository (including
+        # jdocker8, which has no repo under --root).
+        res = self.check("--root", self.t / "code", rc=0)
+        for owner, acct in (("jasondockery", "jasondockery"), ("sworps", "jdocker8"), ("jdocker8", "jdocker8")):
+            self.assertIn(f"ok: {owner} uses {acct} (outside any repository)", res.stdout)
+
+        # Each repo is probed only against its own mapped owner(s), never another owner.
+        self.assertIn(f"ok: sworps uses jdocker8 ({sworps_https})", res.stdout)
+        self.assertNotIn(f"jasondockery uses jasondockery ({sworps_https})", res.stdout)
+        self.assertIn(f"ok: jasondockery uses jasondockery ({personal_https})", res.stdout)
+        self.assertNotIn(f"sworps uses jdocker8 ({personal_https})", res.stdout)
+        self.assertIn(f"ok: sworps uses jdocker8 ({sworps_ssh})", res.stdout)
+        self.assertIn(f"ok: sworps uses jdocker8 ({sworps_ssh_url})", res.stdout)
+        self.assertIn(f"ok: sworps uses jdocker8 ({multi_remote})", res.stdout)
+        self.assertIn(f"ok: jasondockery uses jasondockery ({multi_remote})", res.stdout)
+        self.assertIn(f"ok: unmapped GitHub owner some-unmapped-org (skipped) ({unmapped})", res.stdout)
+        self.assertIn(f"ok: no GitHub remote (skipped) ({gitlab_only})", res.stdout)
+        self.assertIn(f"ok: no GitHub remote (skipped) ({no_remote})", res.stdout)
+
+        # A local .git/config override that breaks a repo's own owner is still caught
+        # (both HTTPS and SSH remotes), while other repos stay ok.
+        self.git("-C", sworps_https, "config", "credential.useHttpPath", "false")
+        self.git("-C", sworps_ssh, "config", "credential.useHttpPath", "false")
+        res = self.check("--root", self.t / "code", rc=1)
+        self.assert_fail_with_fix(res.stdout, f"sworps: git credential fill returns username jasondockery instead of jdocker8 ({sworps_https})")
+        self.assert_fail_with_fix(res.stdout, f"sworps: git credential fill returns username jasondockery instead of jdocker8 ({sworps_ssh})")
+        self.assertIn(f"ok: jasondockery uses jasondockery ({personal_https})", res.stdout)
+        self.assertIn("ok: sworps uses jdocker8 (outside any repository)", res.stdout)
+
+    def _run_wrapper(self, wrapper_path, *args, cwd=None, env=None, input=None):
+        rec = self.t / "gh-record.txt"
+        if rec.exists():
+            rec.unlink()
+        run_env = dict(env if env is not None else self.env)
+        run_env["FAKE_GH_RECORD"] = str(rec)
+        res = self.run_(wrapper_path, *args, cwd=cwd, env=run_env, input=input)
+        data = {}
+        if rec.exists():
+            for line in rec.read_text().splitlines():
+                k, v = line.split("=", 1)
+                data[k] = v
+        return res, data
+
+    def test_gh_owner_wrapper_routing_passthrough_and_no_recursion(self):
+        self.env["FAKE_GH_ACCOUNTS"] = "jasondockery jdocker8"
+        wrap_dir = self.t / "wrap-bin"
+        r = self.run_(SETUP, "--map", "jasondockery=jasondockery",
+                      "--map", "SWORPS=jdocker8", "--install-gh-wrapper", wrap_dir)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        installed_wrapper = wrap_dir / "gh"
+        self.assertTrue(installed_wrapper.exists())
+        self.assertEqual(installed_wrapper.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(installed_wrapper.read_bytes(), WRAPPER.read_bytes())
+
+        # Put wrapper dir BEFORE real gh on PATH; second setup run is idempotent
+        # and still records the real gh (never the wrapper) in github-https.gitconfig.
+        wrap_env = dict(self.env, PATH=f"{wrap_dir}:{self.env['PATH']}")
+        r2 = self.run_(SETUP, "--map", "jasondockery=jasondockery",
+                       "--map", "SWORPS=jdocker8", "--install-gh-wrapper", wrap_dir, env=wrap_env)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn("nothing changed", r2.stdout)
+        self.assertEqual(
+            self.git("config", "--file", self.owned, "--get-all", KEY).stdout.splitlines(),
+            ["", str(self.installed), f"!{self.gh} auth git-credential"],
+        )
+
+        # Refuses to overwrite an existing non-Groundwork gh binary.
+        r_refuse = self.run_(SETUP, "--map", "jasondockery=jasondockery",
+                             "--install-gh-wrapper", self.t / "bin")
+        self.assertEqual(r_refuse.returncode, 1)
+        self.assertIn("refusing to overwrite", r_refuse.stderr)
+
+        sworps_repo = self.repo("sworps-w", "https://github.com/SWORPS/sworps-mono.git")
+        personal_ssh = self.repo("personal-w", "git@github.com:jasondockery/groundwork-core.git")
+        sworps_ssh_url = self.repo("sworps-ssh-w", "ssh://git@github.com:22/SWORPS/ops.git")
+        unmapped_repo = self.repo("unmapped-w", "https://github.com/other-org/lib.git")
+
+        # Routes by current repo's origin remote (HTTPS, SCP SSH, ssh:// URL) without recursion.
+        for repo_dir, expected_tok in (
+            (sworps_repo, "tok-jdocker8"),
+            (personal_ssh, "tok-jasondockery"),
+            (sworps_ssh_url, "tok-jdocker8"),
+        ):
+            res, rec = self._run_wrapper("gh", "pr", "view", "1", cwd=repo_dir, env=wrap_env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", expected_tok), repo_dir)
+            self.assertNotIn("tok-", res.stdout + res.stderr)
+
+        # Routes by -R / --repo in all supported forms, overriding cwd origin.
+        for flag_args, expected_tok in (
+            (["pr", "list", "-R", "SWORPS/sworps-mono"], "tok-jdocker8"),
+            (["pr", "list", "-RSWORPS/sworps-mono"], "tok-jdocker8"),
+            (["issue", "list", "--repo", "jasondockery/groundwork-core"], "tok-jasondockery"),
+            (["issue", "list", "--repo=github.com/SWORPS/sworps-mono"], "tok-jdocker8"),
+            (["repo", "view", "-R", "https://github.com/SWORPS/sworps-mono.git"], "tok-jdocker8"),
+            (["repo", "view", "-R", "git@github.com:SWORPS/sworps-mono.git"], "tok-jdocker8"),
+        ):
+            res, rec = self._run_wrapper("gh", *flag_args, cwd=personal_ssh, env=wrap_env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", expected_tok), flag_args)
+
+        # Explicit -R for unmapped owner or non-github.com host passes through (never falls back to origin).
+        for flag_args in (
+            ["pr", "list", "-R", "other-org/repo"],
+            ["pr", "list", "-R", "ghe.example.com/SWORPS/repo"],
+            ["pr", "list", "-R", "https://gitlab.com/SWORPS/repo"],
+            ["pr", "list", "-R"],
+            ["pr", "list", "--", "-R", "SWORPS/sworps-mono"],
+        ):
+            res, rec = self._run_wrapper("gh", *flag_args, cwd=unmapped_repo, env=wrap_env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(rec["GH_TOKEN_SET"], "", flag_args)
+
+        # Even inside a mapped repo, -R for an unmapped owner must NOT fall back to origin.
+        res, rec = self._run_wrapper("gh", "pr", "list", "-R", "other-org/repo", cwd=sworps_repo, env=wrap_env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(rec["GH_TOKEN_SET"], "")
+
+        # Local .git/config cannot choose ghaccount.<owner>.
+        self.git("-C", unmapped_repo, "config", "ghaccount.other-org", "jdocker8")
+        res, rec = self._run_wrapper("gh", "pr", "list", cwd=unmapped_repo, env=wrap_env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(rec["GH_TOKEN_SET"], "")
+
+        # Existing GH_TOKEN or GITHUB_TOKEN is left untouched.
+        res, rec = self._run_wrapper("gh", "pr", "list", cwd=sworps_repo,
+                                     env=dict(wrap_env, GH_TOKEN="caller-gh-tok"))
+        self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", "caller-gh-tok"))
+        res, rec = self._run_wrapper("gh", "pr", "list", cwd=sworps_repo,
+                                     env=dict(wrap_env, GITHUB_TOKEN="caller-github-tok"))
+        self.assertEqual((rec["GH_TOKEN_SET"], rec["GITHUB_TOKEN_VAL"]), ("", "caller-github-tok"))
+
+        # `gh auth ...` ALWAYS passes through unchanged (no GH_TOKEN injection).
+        auth_env = dict(wrap_env, FAKE_GH_RECORD_AUTH="1")
+        for auth_args in (
+            ["auth", "status"],
+            ["auth", "login"],
+            ["auth", "switch"],
+            ["auth", "token", "-u", "jasondockery"],
+        ):
+            res, rec = self._run_wrapper("gh", *auth_args, cwd=sworps_repo, env=auth_env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(rec["GH_TOKEN_SET"], "", auth_args)
+
+        # Outside any git repo with no -R -> pass through.
+        res, rec = self._run_wrapper("gh", "repo", "list", cwd=self.t, env=wrap_env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(rec["GH_TOKEN_SET"], "")
+
+        # Mapped owner whose account is logged out -> pass through cleanly without GH_TOKEN.
+        logged_out_env = dict(wrap_env, FAKE_GH_ACCOUNTS="jasondockery")
+        res, rec = self._run_wrapper("gh", "pr", "list", cwd=sworps_repo, env=logged_out_env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(rec["GH_TOKEN_SET"], "")
+
+        # GROUNDWORK_GH pointing at the wrapper itself does not recurse (falls through to real gh on PATH).
+        res, rec = self._run_wrapper("gh", "pr", "list", cwd=sworps_repo,
+                                     env=dict(wrap_env, GROUNDWORK_GH=str(installed_wrapper)))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(rec["GH_TOKEN_VAL"], "tok-jdocker8")
+
+        # Symlinked wrapper on PATH before real gh also skips self without recursing.
+        sym_dir = self.t / "sym-bin"
+        sym_dir.mkdir()
+        (sym_dir / "gh").symlink_to(installed_wrapper)
+        sym_env = dict(self.env, PATH=f"{sym_dir}:{wrap_dir}:{self.env['PATH']}")
+        res, rec = self._run_wrapper("gh", "pr", "list", cwd=sworps_repo, env=sym_env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(rec["GH_TOKEN_VAL"], "tok-jdocker8")
+
+        # Preserves argv (with spaces), stdin, stdout, stderr, and exit code.
+        io_env = dict(wrap_env, FAKE_GH_ECHO_STDIN="1", FAKE_GH_STDERR="err-line", FAKE_GH_EXIT="42")
+        res, rec = self._run_wrapper("gh", "pr", "comment", "--body", "hello world",
+                                     cwd=sworps_repo, env=io_env, input="stdin payload\n")
+        self.assertEqual(res.returncode, 42)
+        self.assertEqual(res.stdout, "stdin payload\n")
+        self.assertEqual(res.stderr, "err-line\n")
+        self.assertEqual((rec["ARGC"], rec["ARG3"], rec["ARG4"]), ("4", "--body", "hello world"))
+        self.assertEqual(rec["GH_TOKEN_VAL"], "tok-jdocker8")
+        self.assertNotIn("tok-", res.stdout + res.stderr)
 
 
 if __name__ == "__main__":

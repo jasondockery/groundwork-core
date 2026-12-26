@@ -6,6 +6,7 @@ directory holds no account names; the installer passes the map in, and it
 lives in a Groundwork-owned git config file.
 
 - `owner-credential-helper.sh`: the git credential helper.
+- `gh-owner-wrapper.sh`: lightweight owner-routed wrapper for the `gh` CLI.
 - `setup-github-https.sh`: idempotent setup. Installers call it.
 - `check-github-https.sh`: read-only doctor with `ok:`, `FAIL:` and `fix:`
   lines; exits 1 on any failure.
@@ -79,6 +80,9 @@ Setup writes exactly two things:
 It also installs the helper to
 `${XDG_DATA_HOME:-~/.local/share}/groundwork/git-credential/owner-credential-helper.sh`
 (mode 0755, skipped when the bytes match; `--helper PATH` uses another one),
+optionally installs `gh-owner-wrapper.sh` to `<DIR>/gh` when
+`--install-gh-wrapper DIR` is passed (mode 0755, atomic, idempotent, and
+refuses to overwrite a non-Groundwork `gh` file or symlink),
 sets `gh config set git_protocol https` only when `git_protocol` is not already
 `https`, and verifies that no later `[credential "https://github.com"]` block
 after the include shadows the owned file and that every mapped owner passes the
@@ -139,26 +143,76 @@ The doctor asks git instead of modelling git's config rules. It checks:
 - the helper the owned file names exists and is executable;
 - every mapped account is logged in to gh (only account names are read from
   `gh auth status`; its text is never printed);
-- routing: for each mapped owner, `git credential fill` in nonce-probe mode
+- routing: `git credential fill` in nonce-probe mode
   (`GROUNDWORK_CREDENTIAL_PROBE=<nonce>`, with `GIT_TERMINAL_PROMPT=0`,
   `GIT_ASKPASS=true`, and `GCM_INTERACTIVE=never`) must return the mapped
   account and the exact probe nonce. In probe mode the owner helper answers
   without calling `gh`, so a fallback helper cannot pass even when the mapped
-  account is also the active `gh` account. The doctor probes outside any
-  repository (`https://github.com/<owner>/groundwork-doctor-probe.git`) and
-  again inside each repository given or found up to three levels under each
-  `--root`, using the repository's real GitHub HTTPS remote paths where
-  present. Only usernames matching `^[A-Za-z0-9-]+$` are ever printed; any
-  other username is redacted, and any real password from a fallback helper is
-  never stored or printed. `fill` stores nothing, and the doctor never calls
-  `approve` or `reject`. It does run the configured helpers, which may have
-  side effects such as a keychain prompt; the reset in the chain keeps earlier
-  helpers out.
+  account is also the active `gh` account. Outside any repository, the doctor
+  probes every mapped owner (`https://github.com/<owner>/groundwork-doctor-probe.git`).
+  Inside each repository given or found up to three levels under each
+  `--root`, the doctor inspects the repository's GitHub remote URLs (both
+  HTTPS and SSH forms) and probes only the mapped account(s) for the GitHub
+  owner(s) that repository actually points to, using the repository's real
+  remote paths so URL-specific overrides are caught. If a repository has
+  GitHub remotes for several mapped owners, each distinct mapped owner is
+  checked. Repositories with no GitHub remote or only unmapped GitHub owners
+  are not asserted against another owner's account; the doctor prints an
+  informational `ok: ... (skipped)` line and exits 0. Only usernames matching
+  `^[A-Za-z0-9-]+$` are ever printed; any other username is redacted, and any
+  real password from a fallback helper is never stored or printed. `fill`
+  stores nothing, and the doctor never calls `approve` or `reject`. It does
+  run the configured helpers, which may have side effects such as a keychain
+  prompt; the reset in the chain keeps earlier helpers out.
 
 Anything that overrides the owned file, such as a later `useHttpPath = false`
 or a leftover chain from `gh auth setup-git`, shows up as the wrong username,
 with a fix line that lists the credential and map config and where each value
 comes from.
+
+## Owner-routed `gh` CLI wrapper
+
+`owner-credential-helper.sh` routes `git` over HTTPS, but bare `gh` commands
+(`gh pr`, `gh issue`, `gh repo`, etc.) use whichever `gh` account is currently
+active unless `GH_TOKEN` is set. `gh-owner-wrapper.sh` closes that gap without
+changing `gh`'s active account:
+
+1. **Real `gh` resolution (never recurses)**: looks up `GROUNDWORK_GH`, global
+   `groundwork.ghPath`, the mise shim `~/.local/share/mise/shims/gh`, and then
+   `PATH`, skipping the wrapper itself (by inode identity, including symlinks)
+   wherever it appears.
+2. **Environment tokens win**: if `GH_TOKEN` or `GITHUB_TOKEN` is already set
+   and non-empty, the wrapper leaves it untouched and `exec`s the real `gh`.
+3. **`gh auth ...` always passes through**: `gh auth status`, `gh auth login`,
+   `gh auth token`, `gh auth switch`, etc. are always `exec`d directly to the
+   real `gh` with no token injection.
+4. **Owner resolution**: reads `-R` / `--repo` (`[HOST/]OWNER/REPO` or a
+   GitHub HTTPS/SSH URL, stopping at `--`) if passed; otherwise reads the
+   current repository's `origin` remote URL. When `-R`/`--repo` is given, it
+   never falls back to `origin`.
+5. **Global-only map lookup**: looks up `ghaccount.<owner>` (case-insensitive)
+   with `git config --global --includes` from outside any repository, so a
+   repository's local `.git/config` or `includeIf` cannot choose the account.
+6. **Token injection and pass-through**: resolves the token via
+   `real_gh auth token --hostname github.com --user <account>` and `exec`s the
+   real `gh` with `GH_TOKEN` set, preserving argv, stdin/stdout/stderr, exit
+   code, and signal semantics, and never printing tokens. When not in a git
+   repo and no `-R` is given, when the target is not `github.com`, when the
+   owner is unmapped, when `gh` has no token for the mapped account, or on any
+   parsing doubt, it passes through cleanly to the real `gh` without setting
+   `GH_TOKEN`.
+
+### Installing the wrapper
+
+Platform repos can either:
+
+- pass `--install-gh-wrapper <dir>` to `setup-github-https.sh` (for example,
+  `~/.local/bin` or another directory earlier on `PATH` than the real `gh`);
+  setup installs `gh-owner-wrapper.sh` atomically as `<dir>/gh` (mode 0755),
+  refuses to overwrite an existing non-Groundwork `gh` file or symlink, and
+  still records the real `gh` binary in `github-https.gitconfig`; or
+- copy or symlink `core/git-credential/gh-owner-wrapper.sh` to `<dir>/gh`
+  directly in the platform repo's own installer.
 
 ## Calling it from a platform repo
 
