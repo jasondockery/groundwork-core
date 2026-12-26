@@ -95,10 +95,13 @@ Homebrew's git configure system-wide; without the reset it could serve a cached
 token for the wrong account.
 
 gh is found in this order: `GROUNDWORK_GH`, the global `groundwork.ghPath`, the
-mise shim `~/.local/share/mise/shims/gh`, then `gh` on `PATH`. The shim survives
-gh upgrades (`gh auth setup-git` under mise writes the versioned path), but it
-picks the gh version from the current directory's mise config. To pin one,
-set `GROUNDWORK_GH` or `git config --global groundwork.ghPath /path/to/gh`.
+mise shim `~/.local/share/mise/shims/gh`, then `gh` on `PATH`. When the resolved
+`gh` is a mise shim (`*/mise/shims/gh`), lookup prefers the underlying installed
+binary (e.g. `.../mise/installs/gh/latest/.mise-bins/gh` or `mise which gh`,
+falling back to the shim only if no direct binary is found) so a directory's
+`mise.toml` cannot re-inject `GH_TOKEN` and override the wrapper's chosen token.
+To pin a non-shim binary, set `GROUNDWORK_GH` or
+`git config --global groundwork.ghPath /path/to/gh`.
 
 ### Managed gitconfigs
 
@@ -181,9 +184,12 @@ changing `gh`'s active account:
    `groundwork.ghPath`, the mise shim `~/.local/share/mise/shims/gh`, and then
    `PATH`, skipping any Groundwork `gh` wrapper (by inode identity and by the
    `# groundwork-gh-owner-wrapper` marker in its first two lines, including
-   symlinks and separate copies) wherever it appears. `owner-credential-helper.sh gh-path`
-   and `setup-github-https.sh` apply the same wrapper check so setup always
-   records the real `gh` binary.
+   symlinks and separate copies) wherever it appears. When the resolved `gh` is
+   a mise shim (`*/mise/shims/gh`), it prefers the underlying installed binary
+   (falling back to the shim only if no direct binary is found) so `mise.toml`
+   cannot override `GH_TOKEN`. `owner-credential-helper.sh gh-path` and
+   `setup-github-https.sh` apply the same wrapper and mise-shim resolution so
+   setup always records the real `gh` binary.
 2. **Environment tokens and non-`github.com` hosts win**: if `GH_TOKEN` or
    `GITHUB_TOKEN` is already set and non-empty, or if `GH_HOST` or
    `--hostname` targets a host other than `github.com` (case-insensitive), the
@@ -193,7 +199,10 @@ changing `gh`'s active account:
    real `gh` with no token injection.
 4. **Owner resolution**: follows precedence
    `-R`/`--repo` > `GH_REPO` > explicit target in argv > (repo-scoped commands
-   only) the current repository's `origin` remote:
+   only) the current repository's `origin` remote (HTTPS, `ssh://`/`git+ssh://`,
+   `git://`, or SCP-like SSH; non-`github.com` SSH host aliases matching
+   `[A-Za-z0-9._-]` without a leading `-` are resolved offline with `ssh -G` and
+   accepted when their effective `hostname` is `github.com`):
    - `-R`/`--repo` accepts `[HOST/]OWNER/REPO` or a GitHub HTTPS/SSH URL
      (including `-R=OWNER/REPO`, stopping at `--` and consuming values of
      subcommand-specific and globally unambiguous value-taking flags so

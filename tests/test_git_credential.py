@@ -93,9 +93,10 @@ class GitCredentialTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.t = t = Path(self.tmp.name)
         (t / "bin").mkdir()
-        # chezmoi exits 1: nothing here is managed by it.
+        # chezmoi and mise exit 1: neither is active unless a test installs a fake.
         for name, body in (("gh", FAKE_GH), ("git-credential-osxkeychain", FAKE_KEYCHAIN),
-                           ("chezmoi", "#!/bin/sh\nexit 1\n")):
+                           ("chezmoi", "#!/bin/sh\nexit 1\n"),
+                           ("mise", "#!/bin/sh\nexit 1\n")):
             (t / "bin" / name).write_text(body)
             (t / "bin" / name).chmod(0o755)
         (t / "sysconfig").write_text("[credential]\n\thelper = osxkeychain\n")
@@ -776,6 +777,227 @@ class GitCredentialTest(unittest.TestCase):
         self.assertEqual((rec["ARGC"], rec["ARG3"], rec["ARG4"]), ("4", "--body", "hello world"))
         self.assertEqual(rec["GH_TOKEN_VAL"], "tok-jdocker8")
         self.assertNotIn("tok-", res.stdout + res.stderr)
+
+    def test_binary_gh_no_tr_illegal_byte_sequence_stderr(self):
+        # Simulate a binary with NUL and invalid UTF-8 bytes (e.g. Mach-O header)
+        # in the first 128 bytes under a UTF-8 locale; is_gh_wrapper must emit zero stderr.
+        invalid_bytes = b"\xcf\xfa\xed\xfe\x00\xff\xfe\x80\x81" * 16
+        bin_dir = self.t / "bin-binary"
+        bin_dir.mkdir()
+        raw_bin = bin_dir / "gh"
+        raw_bin.write_bytes(invalid_bytes)
+        raw_bin.chmod(0o755)
+
+        exec_bin = self.t / "bin-exec-gh"
+        exec_bin.write_bytes(b"#!/bin/sh\nexit 0\n" + invalid_bytes)
+        exec_bin.chmod(0o755)
+
+        # Pick an installed UTF-8 locale (en_US.UTF-8 on macOS, C.UTF-8 on Linux).
+        loc = "en_US.UTF-8"
+        avail = subprocess.run(["locale", "-a"], capture_output=True, text=True, timeout=10)
+        if avail.returncode == 0:
+            locales = set(avail.stdout.splitlines())
+            for cand in ("en_US.UTF-8", "C.UTF-8", "UTF-8"):
+                if cand in locales:
+                    loc = cand
+                    break
+
+        utf8_env = dict(self.env, LC_ALL=loc, LANG=loc, GROUNDWORK_GH=str(raw_bin))
+        r_helper = self.run_(HELPER, "gh-path", env=utf8_env)
+        self.assertEqual(r_helper.returncode, 0, r_helper.stderr)
+        self.assertEqual(r_helper.stdout.strip(), str(raw_bin))
+        self.assertEqual(r_helper.stderr, "")
+
+        wrap_env = dict(self.env, LC_ALL=loc, LANG=loc, GROUNDWORK_GH=str(exec_bin))
+        r_wrap = self.run_(WRAPPER, "status", env=wrap_env)
+        self.assertEqual(r_wrap.returncode, 0, r_wrap.stderr)
+        self.assertEqual(r_wrap.stderr, "")
+
+        # setup-github-https.sh --install-gh-wrapper also calls is_gh_wrapper on existing gh.
+        r_setup = self.run_(SETUP, "--map", "example-org=work-account",
+                            "--install-gh-wrapper", bin_dir,
+                            env=dict(self.env, LC_ALL=loc, LANG=loc))
+        self.assertEqual(r_setup.returncode, 1)
+        self.assertIn("refusing to overwrite", r_setup.stderr)
+        self.assertNotIn("Illegal byte sequence", r_setup.stderr)
+
+    def test_gh_owner_wrapper_ssh_host_aliases(self):
+        self.env["FAKE_GH_ACCOUNTS"] = "jasondockery jdocker8"
+        wrap_dir = self.t / "wrap-ssh"
+        r = self.run_(SETUP, "--map", "jasondockery=jasondockery",
+                      "--map", "SWORPS=jdocker8", "--install-gh-wrapper", wrap_dir)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        ssh_cfg = self.t / "ssh_config"
+        ssh_cfg.write_text(
+            "Host github-personal\n"
+            "  HostName github.com\n"
+            "  User git\n\n"
+            "Host github-jasondockery\n"
+            "  HostName GitHub.com\n"
+            "  User git\n\n"
+            "Host gitlab-work\n"
+            "  HostName gitlab.com\n"
+            "  User git\n"
+        )
+        real_ssh = shutil.which("ssh")
+        self.assertIsNotNone(real_ssh, "ssh must be installed for ssh -G alias test")
+        ssh_log = self.t / "ssh-calls.log"
+        ssh_bin = self.t / "ssh-bin"
+        ssh_bin.mkdir()
+        fake_ssh = ssh_bin / "ssh"
+        fake_ssh.write_text(
+            f'#!/bin/sh\n'
+            f'printf "%s\\n" "$*" >> "{ssh_log}"\n'
+            f'exec "{real_ssh}" -F "{ssh_cfg}" "$@"\n'
+        )
+        fake_ssh.chmod(0o755)
+        wrap_env = dict(self.env, PATH=f"{wrap_dir}:{ssh_bin}:{self.env['PATH']}")
+
+        # SCP-like and ssh:// aliases resolving to github.com route to the mapped account.
+        personal_alias = self.repo("alias-personal", "git@github-personal:jasondockery/repo.git")
+        jason_alias = self.repo("alias-jason", "git@github-jasondockery:jasondockery/repo.git")
+        ssh_url_alias = self.repo("alias-ssh-url", "ssh://git@github-personal:22/SWORPS/sworps-mono.git")
+        git_ssh_alias = self.repo("alias-git-ssh", "git+ssh://git@github-jasondockery/jasondockery/repo.git")
+        for repo_dir, expected_tok in (
+            (personal_alias, "tok-jasondockery"),
+            (jason_alias, "tok-jasondockery"),
+            (ssh_url_alias, "tok-jdocker8"),
+            (git_ssh_alias, "tok-jasondockery"),
+        ):
+            res, rec = self._run_wrapper("gh", "pr", "view", "1", cwd=repo_dir, env=wrap_env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", expected_tok), repo_dir)
+
+        # -R and positional URL arguments also resolve SSH host aliases.
+        for args, expected_tok in (
+            (["pr", "list", "-R", "git@github-personal:jasondockery/repo.git"], "tok-jasondockery"),
+            (["pr", "list", "-R", "ssh://git@github-jasondockery/SWORPS/sworps-mono.git"], "tok-jdocker8"),
+            (["repo", "view", "git@github-personal:jasondockery/repo.git"], "tok-jasondockery"),
+        ):
+            res, rec = self._run_wrapper("gh", *args, cwd=self.t, env=wrap_env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", expected_tok), args)
+
+        # Non-GitHub SSH alias must NOT route.
+        gitlab_alias = self.repo("alias-gitlab", "git@gitlab-work:jasondockery/repo.git")
+        res, rec = self._run_wrapper("gh", "pr", "view", "1", cwd=gitlab_alias, env=wrap_env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(rec["GH_TOKEN_SET"], "")
+
+        # HTTPS URLs with an SSH alias name must NOT use ssh -G and must NOT route.
+        if ssh_log.exists():
+            ssh_log.unlink()
+        https_alias = self.repo("alias-https", "https://github-personal/jasondockery/repo.git")
+        res, rec = self._run_wrapper("gh", "pr", "view", "1", cwd=https_alias, env=wrap_env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(rec["GH_TOKEN_SET"], "")
+        self.assertFalse(ssh_log.exists(), "HTTPS URL must never invoke ssh")
+
+        # Leading-'-' hosts and disallowed characters must be rejected and NEVER passed to ssh.
+        for bad_url in (
+            "git@-V:jasondockery/repo.git",
+            "git@-oProxyCommand=evil:jasondockery/repo.git",
+            "ssh://git@-G/jasondockery/repo.git",
+            "ssh://git@-oProxyCommand=evil:22/jasondockery/repo.git",
+            "git@bad$host:jasondockery/repo.git",
+        ):
+            bad_repo = self.repo(f"bad-{abs(hash(bad_url))}", bad_url)
+            res, rec = self._run_wrapper("gh", "pr", "view", "1", cwd=bad_repo, env=wrap_env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(rec["GH_TOKEN_SET"], "", bad_url)
+        self.assertFalse(ssh_log.exists(), f"rejected hosts must never invoke ssh: {ssh_log}")
+
+    def test_mise_shim_bypass_and_fallback(self):
+        self.env["FAKE_GH_ACCOUNTS"] = "jasondockery jdocker8"
+        wrap_dir = self.t / "wrap-mise"
+        r = self.run_(SETUP, "--map", "jasondockery=jasondockery",
+                      "--map", "SWORPS=jdocker8", "--install-gh-wrapper", wrap_dir)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        personal_repo = self.repo("mise-personal", "https://github.com/jasondockery/roost.git")
+        mise_root = self.t / ".local" / "share" / "mise"
+        shim_dir = mise_root / "shims"
+        shim_dir.mkdir(parents=True)
+        shim_gh = shim_dir / "gh"
+        # Fake mise shim that clobbers GH_TOKEN (simulating ~/code/utk/mise.toml)
+        # before delegating to the real gh binary.
+        shim_gh.write_text(
+            f'#!/bin/sh\n'
+            f'export GH_TOKEN="tok-clobbered-by-mise"\n'
+            f'exec "{self.gh}" "$@"\n'
+        )
+        shim_gh.chmod(0o755)
+
+        latest_bin = mise_root / "installs" / "gh" / "latest" / ".mise-bins" / "gh"
+        latest_bin.parent.mkdir(parents=True)
+        latest_bin.write_text(FAKE_GH)
+        latest_bin.chmod(0o755)
+
+        wrap_env = dict(self.env, PATH=f"{wrap_dir}:{self.env['PATH']}")
+
+        # Both gh-path and gh-owner-wrapper prefer the direct installed binary over the shim,
+        # so the wrapper's chosen token is never clobbered by the shim.
+        ghp = self.run_(HELPER, "gh-path", env=wrap_env)
+        self.assertEqual(ghp.returncode, 0, ghp.stderr)
+        self.assertEqual(ghp.stdout.strip(), str(latest_bin))
+
+        res, rec = self._run_wrapper("gh", "repo", "view", "jasondockery/roost",
+                                     cwd=personal_repo, env=wrap_env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", "tok-jasondockery"))
+
+        # Explicit non-shim GROUNDWORK_GH and groundwork.ghPath are respected verbatim.
+        ghp_env = self.run_(HELPER, "gh-path", env=dict(wrap_env, GROUNDWORK_GH=str(self.gh)))
+        self.assertEqual(ghp_env.stdout.strip(), str(self.gh))
+        self.git("config", "--global", "groundwork.ghPath", str(self.gh))
+        ghp_cfg = self.run_(HELPER, "gh-path", env=wrap_env)
+        self.assertEqual(ghp_cfg.stdout.strip(), str(self.gh))
+        self.git("config", "--global", "--unset", "groundwork.ghPath")
+
+        # Explicit GROUNDWORK_GH or groundwork.ghPath pointing at a mise shim resolves to direct binary.
+        ghp_env_shim = self.run_(HELPER, "gh-path", env=dict(wrap_env, GROUNDWORK_GH=str(shim_gh)))
+        self.assertEqual(ghp_env_shim.stdout.strip(), str(latest_bin))
+        self.git("config", "--global", "groundwork.ghPath", str(shim_gh))
+        ghp_cfg_shim = self.run_(HELPER, "gh-path", env=wrap_env)
+        self.assertEqual(ghp_cfg_shim.stdout.strip(), str(latest_bin))
+        self.git("config", "--global", "--unset", "groundwork.ghPath")
+
+        # Without latest/.mise-bins/gh, `mise which gh` is used when executable and non-wrapper.
+        latest_bin.unlink()
+        ver_bin = mise_root / "installs" / "gh" / "2.63.0" / "bin" / "gh"
+        ver_bin.parent.mkdir(parents=True)
+        ver_bin.write_text(FAKE_GH)
+        ver_bin.chmod(0o755)
+        fake_mise = self.t / "bin" / "mise"
+        fake_mise.write_text(f'#!/bin/sh\n[ "$1" = which ] && [ "$2" = gh ] && printf "%s\\n" "{ver_bin}" && exit 0\nexit 1\n')
+        fake_mise.chmod(0o755)
+
+        ghp_which = self.run_(HELPER, "gh-path", env=wrap_env)
+        self.assertEqual(ghp_which.returncode, 0, ghp_which.stderr)
+        self.assertEqual(ghp_which.stdout.strip(), str(ver_bin))
+        res, rec = self._run_wrapper("gh", "repo", "view", "jasondockery/roost",
+                                     cwd=personal_repo, env=wrap_env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", "tok-jasondockery"))
+
+        # If `mise which gh` returns a Groundwork wrapper, skip it and fall back to the shim (no recursion).
+        fake_mise.write_text(f'#!/bin/sh\n[ "$1" = which ] && [ "$2" = gh ] && printf "%s\\n" "{wrap_dir / "gh"}" && exit 0\nexit 1\n')
+        ghp_skip_wrap = self.run_(HELPER, "gh-path", env=wrap_env)
+        self.assertEqual(ghp_skip_wrap.returncode, 0, ghp_skip_wrap.stderr)
+        self.assertEqual(ghp_skip_wrap.stdout.strip(), str(shim_gh))
+
+        # When no direct binary is found at all, fall back to the shim cleanly.
+        fake_mise.write_text("#!/bin/sh\nexit 1\n")
+        ghp_fb = self.run_(HELPER, "gh-path", env=wrap_env)
+        self.assertEqual(ghp_fb.returncode, 0, ghp_fb.stderr)
+        self.assertEqual(ghp_fb.stdout.strip(), str(shim_gh))
+        # Confirm the fake shim really does clobber GH_TOKEN when it is executed directly,
+        # proving the earlier direct-binary assertions actually bypassed the shim.
+        res, rec = self._run_wrapper("gh", "repo", "view", "jasondockery/roost",
+                                     cwd=personal_repo, env=wrap_env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(rec["GH_TOKEN_VAL"], "tok-clobbered-by-mise")
 
 
 if __name__ == "__main__":
