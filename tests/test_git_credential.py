@@ -537,41 +537,76 @@ class GitCredentialTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", "tok-jdocker8"))
 
-        # Cross-repo explicit targets in argv override cwd origin (even from a SWORPS repo).
+        # Cross-repo explicit targets in argv override cwd origin (even from a SWORPS repo),
+        # including when subcommand-specific value flags precede the positional target.
         for xrepo_args in (
             ["pr", "view", "https://github.com/jasondockery/roost/pull/103"],
             ["repo", "view", "https://github.com/jasondockery/roost"],
             ["issue", "view", "git@github.com:jasondockery/roost.git"],
             ["api", "repos/jasondockery/roost/pulls"],
             ["api", "/repos/jasondockery/roost/pulls"],
+            ["api", "-f", "body=hi", "repos/jasondockery/roost/issues/1/comments"],
+            ["api", "-p", "corsair", "--cache", "1h", "repos/jasondockery/roost/pulls"],
             ["api", "/orgs/jasondockery/repos"],
             ["api", "/users/jasondockery"],
             ["repo", "view", "jasondockery/roost"],
             ["repo", "list", "jasondockery"],
+            ["repo", "ls", "jasondockery"],
+            ["repo", "list", "-l", "Go", "jasondockery"],
+            ["repo", "ls", "-l", "Go", "--topic", "cli", "jasondockery"],
+            ["repo", "create", "jasondockery/new-repo"],
+            ["repo", "new", "jasondockery/new-repo"],
+            ["repo", "create", "-d", "desc", "-l", "mit", "-s", ".", "jasondockery/new-repo"],
+            ["repo", "new", "-p", "jasondockery/tmpl", "jasondockery/new-repo"],
+            ["repo", "edit", "-d", "desc", "--homepage", "https://sworps.utk.edu", "jasondockery/roost"],
+            ["repo", "edit", "--template", "jasondockery/roost"],
             ["repo", "clone", "jasondockery/roost"],
             ["repo", "fork", "jasondockery/roost"],
             ["search", "prs", "--owner", "jasondockery"],
             ["search", "prs", "--owner=jasondockery"],
+            ["search", "code", "http://localhost:3000", "--owner", "jasondockery"],
+            ["project", "list", "--owner", "jasondockery"],
         ):
             res, rec = self._run_wrapper("gh", *xrepo_args, cwd=sworps_repo, env=wrap_env)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", "tok-jasondockery"), xrepo_args)
 
-        # `gh api repos/{owner}/{repo}` placeholder still falls back to cwd origin.
-        res, rec = self._run_wrapper("gh", "api", "repos/{owner}/{repo}/pulls", cwd=sworps_repo, env=wrap_env)
-        self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", "tok-jdocker8"))
+        # Non-target URLs (release notes, repo homepage) and repo-scoped commands
+        # whose positional is not OWNER/REPO still route by cwd origin.
+        for cwd_args in (
+            ["api", "repos/{owner}/{repo}/pulls"],
+            ["release", "create", "v1.0", "-n", "See https://example.com"],
+            ["repo", "edit", "--homepage", "https://sworps.utk.edu"],
+            ["repo", "deploy-key", "list"],
+            ["repo", "rename", "new-name"],
+        ):
+            res, rec = self._run_wrapper("gh", *cwd_args, cwd=sworps_repo, env=wrap_env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", "tok-jdocker8"), cwd_args)
 
-        # Conflicting explicit targets, unmapped explicit targets (including leading-digit
-        # owners like 1password), and global non-repo commands without an explicit owner
-        # pass through without falling back to cwd origin.
+        # Conflicting explicit targets, non-github.com primary URL targets, unmapped
+        # explicit targets (including leading-digit owners), and global/authenticated-user
+        # commands without an explicit owner pass through without falling back to cwd origin.
         for pt_args in (
             ["pr", "view", "https://github.com/jasondockery/a/pull/1", "https://github.com/SWORPS/b/pull/2"],
+            ["pr", "view", "https://acme.ghe.com/SWORPS/repo/pull/1"],
             ["repo", "view", "other-org/lib"],
             ["repo", "view", "1password/op"],
             ["repo", "view", "37signals/basecamp"],
             ["search", "prs", "fix"],
             ["gist", "list"],
             ["status"],
+            ["repo", "list"],
+            ["repo", "ls"],
+            ["repo", "list", "-l", "Go"],
+            ["repo", "create"],
+            ["repo", "create", "my-new-repo"],
+            ["repo", "new", "my-new-repo"],
+            ["repo", "gitignore", "list"],
+            ["org", "list"],
+            ["project", "list"],
+            ["ssh-key", "list"],
+            ["gpg-key", "list"],
         ):
             res, rec = self._run_wrapper("gh", *pt_args, cwd=sworps_repo, env=wrap_env)
             self.assertEqual(res.returncode, 0, res.stderr)

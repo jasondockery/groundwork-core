@@ -192,9 +192,10 @@ if [ $# -eq 0 ]; then
 fi
 
 # Scan argv for subcommand, -R/--repo, --hostname, --owner, and positional
-# arguments, stopping at `--`. Only unambiguous value-taking flags consume
-# their next argument; boolean-capable short flags (-a/-f/-l/-m/-n/-p/-r/-s)
-# are never treated as value-taking.
+# arguments, stopping at `--`. Value-taking flags are matched per-subcommand
+# once the command is known (falling back to globally unambiguous value flags),
+# so boolean-capable short flags (-a/-f/-l/-m/-n/-p/-r/-s) are never consumed
+# on commands where they are boolean.
 first_cmd=
 second_pos=
 third_pos=
@@ -218,6 +219,23 @@ record_explicit_owner() {
   elif [ "$(lower "$explicit_owner")" != "$(lower "$cand")" ]; then
     explicit_conflict=1
   fi
+}
+
+# Match a positional URL argument only when it has no whitespace. When
+# is_primary=1, a non-github.com URL marks a non-GitHub target (pass through
+# without falling back to origin); otherwise non-github.com URLs are ignored.
+check_target_url() {
+  local cand=$1 is_primary=$2 url_owner
+  case "$cand" in
+    ''|*[[:space:]]*) return 0 ;;
+    *://*|*@*:*|[Gg][Ii][Tt][Hh][Uu][Bb].[Cc][Oo][Mm]:*)
+      if url_owner=$(owner_from_url "$cand"); then
+        record_explicit_owner "$url_owner"
+      elif [ "$is_primary" = 1 ]; then
+        record_explicit_owner ""
+      fi
+      ;;
+  esac
 }
 
 for arg in "$@"; do
@@ -262,29 +280,71 @@ for arg in "$@"; do
     --owner=*)
       record_explicit_owner "${arg#--owner=}"
       ;;
-    -b|--body|-t|--title|--message|-F|--body-file|--field|--raw-field|--format|-H|--header|-q|--jq|--notes|--notes-file|--template|-X|--method|--json|-L|--limit|--label|-B|--base|--head|--assignee|--author|--state|-S|--search|--reviewer|--project|--milestone|--input)
-      skip_kind=value
-      ;;
     -*)
+      # Subcommand-specific value-taking flags (verified against gh).
+      case "$first_cmd:$second_pos" in
+        api:*)
+          case "$arg" in
+            -f|--raw-field|-F|--field|-p|--preview|--cache|-H|--header|-q|--jq|-X|--method|--input|-t|--template)
+              skip_kind=value; continue ;;
+          esac
+          ;;
+        repo:list|repo:ls)
+          case "$arg" in
+            -l|--language|--topic|--visibility|-L|--limit|-q|--jq|--json|-t|--template)
+              skip_kind=value; continue ;;
+          esac
+          ;;
+        repo:create|repo:new)
+          case "$arg" in
+            -d|--description|-g|--gitignore|--hash-algorithm|-h|--homepage|-l|--license|-r|--remote|-s|--source|-t|--team|-p|--template)
+              skip_kind=value; continue ;;
+          esac
+          ;;
+        repo:edit)
+          case "$arg" in
+            -d|--description|-h|--homepage|--default-branch|--add-topic|--remove-topic|--visibility|--squash-merge-commit-message)
+              skip_kind=value; continue ;;
+            --template)
+              continue ;;
+          esac
+          ;;
+        release:create|release:edit)
+          case "$arg" in
+            -n|--notes|--notes-file|-t|--title|--target|--discussion-category)
+              skip_kind=value; continue ;;
+          esac
+          ;;
+      esac
+      # Globally unambiguous value-taking flags.
+      case "$arg" in
+        -b|--body|-t|--title|--message|-F|--body-file|--field|--raw-field|--format|-H|--header|-q|--jq|--notes|--notes-file|--template|-X|--method|--json|-L|--limit|--label|-B|--base|--head|--assignee|--author|--state|-S|--search|--reviewer|--project|--milestone|--input)
+          skip_kind=value
+          ;;
+      esac
       ;;
     *)
       if [ -z "$first_cmd" ]; then
         first_cmd=$arg
       else
+        pos_is_primary=0
         if [ -z "$second_pos" ]; then
           second_pos=$arg
+          [ "$first_cmd" = browse ] && pos_is_primary=1
         elif [ -z "$third_pos" ]; then
           third_pos=$arg
+          pos_is_primary=1
         fi
-        case "$arg" in
-          *://*|*@*:*|[Gg][Ii][Tt][Hh][Uu][Bb].[Cc][Oo][Mm]:*)
-            if [ "$first_cmd" != api ]; then
-              if url_owner=$(owner_from_url "$arg"); then
-                record_explicit_owner "$url_owner"
-              else
-                record_explicit_owner ""
-              fi
-            fi
+        case "$first_cmd" in
+          pr|issue|browse)
+            check_target_url "$arg" "$pos_is_primary"
+            ;;
+          repo)
+            case "$second_pos" in
+              view|clone|fork|edit|delete|archive|unarchive|sync|set-default)
+                [ "$pos_is_primary" = 1 ] && check_target_url "$arg" 1
+                ;;
+            esac
             ;;
         esac
       fi
@@ -345,13 +405,20 @@ elif [ "$first_cmd" = repo ] && [ -n "$third_pos" ]; then
     *://*|*@*:*|[Gg][Ii][Tt][Hh][Uu][Bb].[Cc][Oo][Mm]:*) ;;
     *)
       case "$second_pos" in
-        list)
+        list|ls)
           case "$third_pos" in
             */*) ;;
             *) record_explicit_owner "$third_pos" ;;
           esac
           ;;
-        view|clone|fork|edit|delete|archive|unarchive|rename|sync|deploy-key|autolink|set-default)
+        create|new)
+          if repo_pos_owner=$(owner_from_repo_arg "$third_pos"); then
+            record_explicit_owner "$repo_pos_owner"
+          elif [ "${third_pos#*/}" != "$third_pos" ]; then
+            record_explicit_owner ""
+          fi
+          ;;
+        view|clone|fork|edit|delete|archive|unarchive|sync|set-default)
           if repo_pos_owner=$(owner_from_repo_arg "$third_pos"); then
             record_explicit_owner "$repo_pos_owner"
           elif [ "${third_pos#*/}" != "$third_pos" ]; then
@@ -373,9 +440,15 @@ elif [ "$explicit_seen" = 1 ]; then
   [ "$explicit_conflict" = 0 ] && [ -n "$explicit_owner" ] || exec "$real_gh" "$@"
   owner=$explicit_owner
 else
+  # Global / authenticated-user commands never fall back to cwd origin.
   case "$first_cmd" in
-    search|gist|status) exec "$real_gh" "$@" ;;
+    search|gist|status|org|project|ssh-key|gpg-key) exec "$real_gh" "$@" ;;
   esac
+  if [ "$first_cmd" = repo ]; then
+    case "$second_pos" in
+      list|ls|create|new|gitignore|license) exec "$real_gh" "$@" ;;
+    esac
+  fi
   origin_url=$(git remote get-url origin 2>/dev/null) || exec "$real_gh" "$@"
   owner=$(owner_from_url "$origin_url") || exec "$real_gh" "$@"
 fi

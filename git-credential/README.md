@@ -195,19 +195,26 @@ changing `gh`'s active account:
    `-R`/`--repo` > `GH_REPO` > explicit target in argv > (repo-scoped commands
    only) the current repository's `origin` remote:
    - `-R`/`--repo` accepts `[HOST/]OWNER/REPO` or a GitHub HTTPS/SSH URL
-     (including `-R=OWNER/REPO`, stopping at `--` and consuming values only of
-     unambiguous value-taking flags so boolean short flags like `-s`/`-a`/`-f`
-     are never misread).
+     (including `-R=OWNER/REPO`, stopping at `--` and consuming values of
+     subcommand-specific and globally unambiguous value-taking flags so
+     boolean short flags like `-s`/`-a`/`-f` are never misread on commands
+     where they are boolean).
    - Explicit argv targets recognized before falling back to `origin`:
-     positional GitHub URLs (`https://github.com/<owner>/...` or SSH forms),
-     `gh api [/]repos/<owner>/...`, `/orgs/<owner>/...`, `/users/<owner>/...`,
-     `gh repo <subcmd> <owner>[/<repo>]` (including `gh repo list <owner>`),
-     and `--owner <owner>` / `--owner=<owner>`. If multiple explicit targets
-     disagree on owner, or an explicit target is unmapped or non-`github.com`,
-     the wrapper passes through without falling back to `origin`.
-   - Global non-repo commands (`gh search ...`, `gh gist ...`, `gh status`)
-     never fall back to the current directory's `origin` remote when no
-     explicit owner/repo/URL is given; they pass through unchanged.
+     positional GitHub URLs (without whitespace) on target-URL commands (`pr`,
+     `issue`, `browse`, and `repo` target subcommands), `gh api
+     [/]repos/<owner>/...`, `/orgs/<owner>/...`, `/users/<owner>/...`, `gh
+     repo <subcmd> <owner>/<repo>` (`view`, `clone`, `fork`, `edit`, `delete`,
+     `archive`, `unarchive`, `sync`, `set-default`, `create`/`new`), `gh repo
+     list|ls <owner>`, and `--owner <owner>` / `--owner=<owner>`. If multiple
+     explicit targets disagree on owner, or an explicit target is unmapped or
+     non-`github.com`, the wrapper passes through without falling back to
+     `origin`.
+   - Global and authenticated-user commands (`gh search`, `gh gist`, `gh
+     status`, `gh org`, `gh project`, `gh ssh-key`, `gh gpg-key`, bare `gh
+     repo list|ls`, `gh repo create|new` without `OWNER/`, and `gh repo
+     gitignore|license`) never fall back to the current directory's `origin`
+     remote when no explicit owner/repo/URL is given; they pass through
+     unchanged.
 5. **Global-only map lookup**: looks up `ghaccount.<owner>` (case-insensitive)
    with `git config --global --includes` from outside any repository, so a
    repository's local `.git/config` or `includeIf` cannot choose the account.
