@@ -29,7 +29,7 @@ is_gh_wrapper() {
     IFS= read -r l1 || true
     IFS= read -r l2 || true
   } <<EOF
-$(dd if="$f" bs=128 count=1 2>/dev/null | tr -d '\0')
+$(dd if="$f" bs=128 count=1 2>/dev/null | LC_ALL=C tr -d '\0')
 EOF
   [ "$l1" = "# groundwork-gh-owner-wrapper" ] || [ "$l2" = "# groundwork-gh-owner-wrapper" ]
 }
@@ -40,13 +40,47 @@ is_real_gh() {
   ! is_gh_wrapper "$cand"
 }
 
+# If CAND is a mise shim (*/mise/shims/gh), prefer the underlying installed
+# binary so mise.toml env vars (such as GH_TOKEN) cannot clobber the token
+# selected by the wrapper. Falls back to CAND only if no direct binary is found.
+resolve_mise_shim() {
+  local cand=$1 mise_root bin
+  case "$cand" in
+    */mise/shims/gh) ;;
+    *) printf '%s\n' "$cand"; return 0 ;;
+  esac
+  mise_root=${cand%/shims/gh}
+  for bin in \
+    "$mise_root/installs/gh/latest/.mise-bins/gh" \
+    "$mise_root/installs/gh/latest/bin/gh" \
+    "$mise_root/installs/gh/latest/gh"; do
+    if is_real_gh "$bin"; then
+      case "$bin" in
+        */mise/shims/gh) ;;
+        *) printf '%s\n' "$bin"; return 0 ;;
+      esac
+    fi
+  done
+  if command -v mise >/dev/null 2>&1; then
+    bin=$(mise which gh </dev/null 2>/dev/null) || bin=
+    if is_real_gh "$bin"; then
+      case "$bin" in
+        */mise/shims/gh) ;;
+        *) printf '%s\n' "$bin"; return 0 ;;
+      esac
+    fi
+  fi
+  printf '%s\n' "$cand"
+}
+
 # gh lookup order: GROUNDWORK_GH, global `groundwork.ghPath`, the mise shim
-# (stable across gh upgrades), then PATH, skipping any Groundwork gh wrapper.
+# (preferring its underlying installed binary over the shim), then PATH,
+# skipping any Groundwork gh wrapper.
 gh_path() {
   local p rest dir cand
   for p in "${GROUNDWORK_GH:-}" "$(gcfg --get groundwork.ghPath)" \
            "${HOME:+$HOME/.local/share/mise/shims/gh}"; do
-    if is_real_gh "$p"; then printf '%s\n' "$p"; return 0; fi
+    if is_real_gh "$p"; then resolve_mise_shim "$p"; return 0; fi
   done
   rest=${PATH:-}
   while [ -n "$rest" ]; do
@@ -56,7 +90,7 @@ gh_path() {
     esac
     [ -n "$dir" ] || continue
     cand="$dir/gh"
-    if is_real_gh "$cand"; then printf '%s\n' "$cand"; return 0; fi
+    if is_real_gh "$cand"; then resolve_mise_shim "$cand"; return 0; fi
   done
   return 1
 }

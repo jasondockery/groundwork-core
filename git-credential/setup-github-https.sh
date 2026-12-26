@@ -71,7 +71,7 @@ is_gh_wrapper() {
     IFS= read -r l1 || true
     IFS= read -r l2 || true
   } <<EOF
-$(dd if="$f" bs=128 count=1 2>/dev/null | tr -d '\0')
+$(dd if="$f" bs=128 count=1 2>/dev/null | LC_ALL=C tr -d '\0')
 EOF
   [ "$l1" = "# groundwork-gh-owner-wrapper" ] || [ "$l2" = "# groundwork-gh-owner-wrapper" ]
 }

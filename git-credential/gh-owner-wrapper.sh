@@ -30,7 +30,7 @@ is_gh_wrapper() {
     IFS= read -r l1 || true
     IFS= read -r l2 || true
   } <<EOF
-$(dd if="$f" bs=128 count=1 2>/dev/null | tr -d '\0')
+$(dd if="$f" bs=128 count=1 2>/dev/null | LC_ALL=C tr -d '\0')
 EOF
   [ "$l1" = "# groundwork-gh-owner-wrapper" ] || [ "$l2" = "# groundwork-gh-owner-wrapper" ]
 }
@@ -44,15 +44,49 @@ is_real_gh() {
   ! is_gh_wrapper "$cand"
 }
 
+# If CAND is a mise shim (*/mise/shims/gh), prefer the underlying installed
+# binary so mise.toml env vars (such as GH_TOKEN) cannot clobber the token
+# selected by the wrapper. Falls back to CAND only if no direct binary is found.
+resolve_mise_shim() {
+  local cand=$1 mise_root bin
+  case "$cand" in
+    */mise/shims/gh) ;;
+    *) printf '%s\n' "$cand"; return 0 ;;
+  esac
+  mise_root=${cand%/shims/gh}
+  for bin in \
+    "$mise_root/installs/gh/latest/.mise-bins/gh" \
+    "$mise_root/installs/gh/latest/bin/gh" \
+    "$mise_root/installs/gh/latest/gh"; do
+    if is_real_gh "$bin"; then
+      case "$bin" in
+        */mise/shims/gh) ;;
+        *) printf '%s\n' "$bin"; return 0 ;;
+      esac
+    fi
+  done
+  if command -v mise >/dev/null 2>&1; then
+    bin=$(mise which gh </dev/null 2>/dev/null) || bin=
+    if is_real_gh "$bin"; then
+      case "$bin" in
+        */mise/shims/gh) ;;
+        *) printf '%s\n' "$bin"; return 0 ;;
+      esac
+    fi
+  fi
+  printf '%s\n' "$cand"
+}
+
 # Resolve real gh in the same order as owner-credential-helper.sh gh-path:
-# GROUNDWORK_GH, global groundwork.ghPath, mise shim, then PATH, skipping this
-# wrapper and any other Groundwork wrapper copy wherever it appears.
+# GROUNDWORK_GH, global groundwork.ghPath, mise shim (preferring its underlying
+# installed binary over the shim), then PATH, skipping this wrapper and any
+# other Groundwork wrapper copy wherever it appears.
 find_real_gh() {
   local p rest dir cand
   for p in "${GROUNDWORK_GH:-}" "$(gcfg --get groundwork.ghPath)" \
            "${HOME:+$HOME/.local/share/mise/shims/gh}"; do
     if is_real_gh "$p"; then
-      printf '%s\n' "$p"
+      resolve_mise_shim "$p"
       return 0
     fi
   done
@@ -65,50 +99,81 @@ find_real_gh() {
     [ -n "$dir" ] || continue
     cand="$dir/gh"
     if is_real_gh "$cand"; then
-      printf '%s\n' "$cand"
+      resolve_mise_shim "$cand"
       return 0
     fi
   done
   return 1
 }
 
+# True if an SSH host alias resolves offline (via ssh -G) to github.com.
+# Rejects leading '-' and any character outside ASCII [A-Za-z0-9._-].
+ssh_host_is_github() {
+  local LC_ALL=C h=$1 resolved
+  case "$h" in
+    ''|-*|*[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+  resolved=$(ssh -G -- "$h" </dev/null 2>/dev/null \
+    | LC_ALL=C awk '/^hostname / { print tolower($2); exit }') || return 1
+  [ "$resolved" = github.com ]
+}
+
 # Extract GitHub owner from a github.com URL (HTTPS, SSH URL, git://, or
-# SCP-like SSH). Returns 1 for non-github.com or malformed URLs.
+# SCP-like SSH, including offline SSH host aliases resolving to github.com).
+# Returns 1 for non-github.com or malformed URLs.
 owner_from_url() {
-  local LC_ALL=C u=$1 proto host rest owner
+  local LC_ALL=C u=$1 proto raw_host host rest owner
   case "$u" in
     *://*)
       proto=$(lower "${u%%://*}")
       rest=${u#*://}
       case "$rest" in */*) ;; *) return 1 ;; esac
-      host=${rest%%/*}
+      raw_host=${rest%%/*}
       rest=${rest#*/}
-      host=${host##*@}
-      host=$(lower "$host")
+      raw_host=${raw_host##*@}
       case "$proto" in
         https)
+          host=$(lower "$raw_host")
           host=${host%:443}
+          [ "$host" = github.com ] || return 1
           ;;
-        ssh|git+ssh|git)
-          case "$host" in
+        ssh|git+ssh)
+          case "$raw_host" in
             *:*)
-              case "${host#*:}" in
+              case "${raw_host#*:}" in
                 ''|*[!0-9]*) return 1 ;;
               esac
-              host=${host%%:*}
+              raw_host=${raw_host%%:*}
               ;;
           esac
+          host=$(lower "$raw_host")
+          if [ "$host" != github.com ]; then
+            ssh_host_is_github "$raw_host" || return 1
+          fi
+          ;;
+        git)
+          case "$raw_host" in
+            *:*)
+              case "${raw_host#*:}" in
+                ''|*[!0-9]*) return 1 ;;
+              esac
+              raw_host=${raw_host%%:*}
+              ;;
+          esac
+          host=$(lower "$raw_host")
+          [ "$host" = github.com ] || return 1
           ;;
         *) return 1 ;;
       esac
-      [ "$host" = github.com ] || return 1
       ;;
     *:*)
-      host=${u%%:*}
+      raw_host=${u%%:*}
       rest=${u#*:}
-      host=${host##*@}
-      host=$(lower "$host")
-      [ "$host" = github.com ] || return 1
+      raw_host=${raw_host##*@}
+      host=$(lower "$raw_host")
+      if [ "$host" != github.com ]; then
+        ssh_host_is_github "$raw_host" || return 1
+      fi
       rest=${rest#/}
       ;;
     *) return 1 ;;
