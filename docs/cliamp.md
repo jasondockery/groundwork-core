@@ -44,15 +44,15 @@ Anonymous YouTube playback can be blocked. `yt-dlp` then reports `Sign in to con
 
 Native WebAssembly provider plugins (`cliamp/provider-soundcloud`, `cliamp/provider-mixcloud`, `cliamp/provider-ytmusic`) are optional. A user who wants in-app catalog browsing for SoundCloud or Mixcloud can run `cliamp plugins install` manually and approve permissions themselves. Groundwork must not install, enable, or trust plugins.
 
-YouTube and YouTube Music stay off. Browsing those libraries needs a browser sign-in (`cookies_from`), `cookies_file`, or Google OAuth. Groundwork never adds `[ytmusic]`, `[plugins.ytmusic]`, browser cookies, or OAuth credentials.
+YouTube and YouTube Music stay off. In cliamp v3.1.0, `cliamp/provider-ytmusic` uses `cookies_from` or Google Desktop OAuth (`client_id` and `client_secret`, stored in the plugin's own credential store) for personal library browsing. Groundwork never adds `[ytmusic]`, `[plugins.ytmusic]`, browser cookies (`cookies_from`), `cookies_file`, or OAuth credentials.
 
-These providers also stay unconfigured:
+These standalone Wasm provider plugins also stay unconfigured:
 
 | Provider | Why it is left out |
 | --- | --- |
-| NetEase | It needs a browser session from music.163.com (`cookies_from` or `cookies_file`). The usual path is `cliamp setup`. |
-| Yandex | It needs a personal OAuth token. |
-| Audiobookshelf | It is a self-hosted server. It needs a server URL plus an API token, or a username and password. |
+| NetEase (`cliamp/provider-netease`) | Standalone Wasm plugin (`[plugins.netease]` uses `user_id` and `cookies_from`, not `cookies_file`). Optional manual install via `cliamp plugins install`. |
+| Yandex (`cliamp/provider-yandex`) | Standalone Wasm plugin. It needs a personal OAuth `token` in the plugin credential store (`cliamp setup yandex`). |
+| Audiobookshelf (`cliamp/provider-audiobookshelf`) | Standalone Wasm plugin for a self-hosted server. It needs a server `url` plus `token`, or `user` and `password` (and `allowed_private_addresses` for a local server). |
 
 `[podcast]` is left at upstream defaults (podcasts are always on, `country` defaults to `"us"`). `[radio] country` is left unset. Audio settings (`sample_rate`, `buffer_ms`, `resample_quality`, `bit_depth`) are left unset.
 

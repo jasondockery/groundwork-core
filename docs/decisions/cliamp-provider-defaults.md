@@ -29,7 +29,7 @@ On 2026-12-26, the owner chose Option A:
 
 `cliamp search`, `cliamp search-sc`, and playing a YouTube, SoundCloud, or Mixcloud URL use `yt-dlp`. They do not need any native provider plugin or account. A 24/7 live stream can be a `[[station]]` in the person's own `radios.toml`. This repo does not ship that file. It is the person's file, and stream URLs rot.
 
-YouTube and YouTube Music stay off because browsing those libraries needs a sign-in. Upstream offers browser cookies (`cookies_from`, `cookies_file`) or Google OAuth, and stores OAuth tokens in `ytmusic_credentials.json`. The owner does not want to sign in to YouTube. Groundwork never adds YouTube sign-in, `cookies_from`, `cookies_file`, or OAuth anywhere.
+YouTube and YouTube Music stay off because browsing personal libraries needs a sign-in. In cliamp v3.1.0, `cliamp/provider-ytmusic` exposes `cookies_from` and Google Desktop OAuth (`client_id` and `client_secret`), storing secrets in a per-plugin credential store (legacy v2.5 `ytmusic_credentials.json` is ignored). The owner does not want to sign in to YouTube. Groundwork never adds YouTube sign-in, browser cookies (`cookies_from`), `cookies_file`, or OAuth anywhere.
 
 Anonymous playback can still be blocked. `yt-dlp` reports `Sign in to confirm you're not a bot`. That limit is accepted. Groundwork does not add cookies or OAuth to get past it.
 
@@ -51,9 +51,9 @@ A book feed works as `cliamp <url>`, as a Podcasts `/` search of the RSS URL plu
 | Candidate | Upstream requirement | Decision |
 | --- | --- | --- |
 | Native Wasm plugins (`provider-soundcloud`, `provider-mixcloud`, `provider-ytmusic`) | `cliamp plugins install` with interactive permission approval and `[plugins.*]` config. | Omit. Optional manual user install; Groundwork never installs or trusts plugins. |
-| NetEase | A browser session at music.163.com. `cookies_from` or a Netscape `cookies_file`. `cliamp setup` is the usual path. | Omit. It needs a sign-in. |
-| Yandex | A personal OAuth token in `token`. | Omit. It needs a token. |
-| Audiobookshelf | A self-hosted server URL plus an API token, or a username and password. | Omit. There is no shared server. |
+| NetEase (`cliamp/provider-netease`) | Standalone Wasm plugin; `[plugins.netease]` uses `user_id` and `cookies_from` (does not read `cookies_file`). | Omit. Optional manual plugin install. |
+| Yandex (`cliamp/provider-yandex`) | Standalone Wasm plugin; requires a personal OAuth `token` in the plugin credential store (`cliamp setup yandex`). | Omit. It needs a plugin and a personal token. |
+| Audiobookshelf (`cliamp/provider-audiobookshelf`) | Standalone Wasm plugin for a self-hosted server; requires `url` plus `token` or `user` and `password` (and `allowed_private_addresses` for a local server). | Omit. There is no shared server. |
 | `[podcast]` options | Podcasts are always registered. `country` defaults to `"us"`. | Omit. The default is already the chart we want. |
 | `[radio] country` | Unset means cliamp asks once before reading a country from the timezone and locale. | Omit. Do not answer that question from this repo. |
 | Audio settings | `sample_rate`, `buffer_ms`, `resample_quality`, `bit_depth` have upstream defaults. | Omit. No audio change was requested. |
