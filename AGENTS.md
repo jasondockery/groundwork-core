@@ -26,16 +26,17 @@ Read `README.md` and `AI_THESIS.md` before changing the shared pages.
 - Machine-layer resource watch (finding format, per-machine baseline and drift, report and notify path, observe-and-advise-only rule, and work-repo doctor contract) has one contract in `docs/resource-watch.md` and shared logic in `resource-watch/`. OS collectors, OS-specific fixes, and OS notification wrappers stay in the environment repos.
 - Machine disk cleanup has one contract in `docs/disk-cleanup.md` and one helper in `disk-cleanup/`, called in place from the `core` pin. The rules, never-touch list, thresholds, report, and dry run stay here. OS package managers, simulators, and service settings stay in the environment repos' steps files.
 - T3 Code Nightly and Herdr are the selected shared tool direction; do not invent an upstream `edge` channel or install anything from this documentation-only repo.
-- Engineering work follows Compass: start at `.compass/COMPASS.md`, with terms in `.compass/TERMINOLOGY.md`. Load `skills/reviewable-agent-workspaces/SKILL.md` before implementation or worktree changes, `skills/concurrent-agent-runtimes/SKILL.md` before starting or inspecting concurrent processes, and `skills/repeatable-agent-execution/SKILL.md` before the first edit in a checkout and before final proof. Selected skills, loaded from `skills/` when a task touches their area: `acceptance-evidence`, `accessible-product-development`, `agent-orchestration`, `ai-backend-change`, `ci-workflow-change`, `dependency-change`, `developer-tool-change`, `field-failure-backpressure`, `github-delivery-workflow`, `inclusive-content-design`, `inclusive-product-foundation`, `independent-code-review`, `internationalization-first`, `performance-sensitive-change`, `privacy-by-design`, `repo-contribution-etiquette`, `secure-by-design`, `shell-script-change`, `skill-authoring`, `terminal-program-ux`, `testing-strategy`, `toolchain-authority`. GitHub writes follow `repo-contribution-etiquette` (act as the account that owns the repository).
+- Engineering work follows Compass (`.compass/COMPASS.md`) and its on-demand skills in `skills/` (verified with `node .compass/check-compass.mjs`).
 - The shared Renovate preset covers dependency policy; that reference does not imply central-runner coverage.
-- Blocking CI tier wall-clock budget: about 1 minute (matching the budget comment in `.github/workflows/ci.yml`; `timeout-minutes: 5` is the separate hang guard). Over budget, shard by measured duration, select affected tests, or slim the suite under `skills/testing-strategy/SKILL.md` instead of raising the budget or hang guard.
+- Blocking CI tier wall-clock budget: about 1 minute (matching the budget comment in `.github/workflows/ci.yml`; `timeout-minutes: 5` is the separate hang guard). Over budget, shard by measured duration, select affected tests, or slim the suite under `skills/verification/SKILL.md` instead of raising the budget or hang guard.
+- Verification commands: `node .compass/check-compass.mjs`, `python3 -I -m unittest discover -s tests`, and `git ls-files -z '*.sh' | xargs -0 -r shellcheck -x`.
 
 ## Layout
 
 | Path | Role |
 |---|---|
 | `docs/` | Shared teaching pages. See `docs/README.md`. |
-| `skills/` | Opted-in Compass skills (receipt-verified) and local documentation skills; read `skills/README.md` before selecting one. |
+| `skills/` | Projected Compass skills (verified by `.compass/check-compass.mjs`) and local documentation skills; see `skills/README.md`. |
 | `skel/` | Project scaffolds a person can copy. |
 | `omarchy/` | Data-only Omarchy plugin manifests. See `omarchy/README.md`. |
 | `browser/` | Shared Brave default, policy overrides, and the one offered extension. See `browser/README.md`. |
