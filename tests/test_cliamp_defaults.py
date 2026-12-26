@@ -598,6 +598,12 @@ class CliampDefaultsTests(unittest.TestCase):
             "unclosed-brace.toml": b"soundcloud = { CANARY\n",
             "unclosed-bracket.toml": b'items = [ "CANARY"\n',
             "quoted-header.toml": b'["soundcloud"]\ntoken = "CANARY"\n',
+            "quoted-header-sub.toml": b'["soundcloud".likes]\ntoken = "CANARY"\n',
+            "quoted-array.toml": b'[["soundcloud"]]\ntoken = "CANARY"\n',
+            "quoted-array-sub.toml": b'[["soundcloud".likes]]\ntoken = "CANARY"\n',
+            "empty-array.toml": b'[[]]\ntoken = "CANARY"\n',
+            "bad-array-dots.toml": b'[[soundcloud..likes]]\ntoken = "CANARY"\n',
+            "bad-header-dots.toml": b'[.soundcloud]\ntoken = "CANARY"\n',
             "quoted-key.toml": b'"enabled" = false\ntoken = "CANARY"\n',
             "inline.toml": b'soundcloud = { enabled = false, token = "CANARY" }\n',
             "direct.toml": b'soundcloud = "CANARY"\n',
@@ -628,3 +634,23 @@ class CliampDefaultsTests(unittest.TestCase):
         self.assertEqual(Path(target).read_bytes(), b"volume = 1\n")
         self.assertEqual(os.stat(target).st_mtime_ns, target_mtime)
         self.assert_no_temps()
+
+    def test_readonly_parent_allows_noop_and_fail_closed(self):
+        ro_dir = os.path.join(self.work, "readonly")
+        os.mkdir(ro_dir, 0o755)
+        self.addCleanup(os.chmod, ro_dir, 0o755)
+        complete = self.write("readonly/complete.toml", SHIPPED, 0o644)
+        nul_file = self.write("readonly/nul.toml", b'token = "CANARY"\n\x00', 0o644)
+        os.chmod(ro_dir, 0o555)
+
+        noop = self.run_helper("--config", complete, "--defaults", str(DEFAULTS))
+        self.assertEqual(noop.returncode, 0, noop.stderr.decode())
+        self.assertEqual(
+            noop.stderr,
+            f"apply-defaults.sh: nothing changed in {complete}\n".encode(),
+        )
+
+        closed = self.run_helper("--config", nul_file, "--defaults", str(DEFAULTS))
+        self.assertEqual(closed.returncode, 78, closed.stderr.decode())
+        self.assertIn("NUL", closed.stderr.decode())
+        self.assertNotIn("CANARY", closed.stderr.decode())

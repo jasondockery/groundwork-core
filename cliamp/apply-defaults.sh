@@ -26,16 +26,11 @@ prog=${0##*/}
 config_path=
 defaults_path=
 tmp=
-nul_tmp=
 
 cleanup() {
   if [ -n "${tmp}" ]; then
     rm -f -- "$tmp"
     tmp=
-  fi
-  if [ -n "${nul_tmp}" ]; then
-    rm -f -- "$nul_tmp"
-    nul_tmp=
   fi
 }
 trap cleanup EXIT
@@ -114,6 +109,7 @@ scan_line() {
         continue
       fi
       if [ "$c" = '"' ]; then
+        code="${code}\"\""
         in_d=0
       fi
       i=$((i + 1))
@@ -121,6 +117,7 @@ scan_line() {
     fi
     if [ "$in_s" -eq 1 ]; then
       if [ "$c" = "'" ]; then
+        code="${code}''"
         in_s=0
       fi
       i=$((i + 1))
@@ -383,21 +380,13 @@ ensure_parent() {
   done
 }
 
-# BSD grep treats a NUL pattern as empty and matches every file. Compare the
-# file with its NUL bytes removed instead.
+# BSD grep treats a NUL pattern as empty and matches every file. Compare byte
+# counts before and after stripping NUL bytes without writing to disk.
 file_has_nul() {
-  local dir
-  dir=$(dirname -- "$1")
-  nul_tmp=$(mktemp "${dir}/.cliamp-apply-defaults.XXXXXX") || die 1 "cannot create a temporary file in ${dir}"
-  tr -d '\000' < "$1" > "$nul_tmp"
-  if cmp -s "$1" "$nul_tmp"; then
-    rm -f -- "$nul_tmp"
-    nul_tmp=
-    return 1
-  fi
-  rm -f -- "$nul_tmp"
-  nul_tmp=
-  return 0
+  local raw stripped
+  raw=$(wc -c < "$1") || die 1 "cannot read ${1}"
+  stripped=$(tr -d '\000' < "$1" | wc -c) || die 1 "cannot read ${1}"
+  [ "$((raw))" -ne "$((stripped))" ]
 }
 
 mark_key_present() {
@@ -425,6 +414,7 @@ remember_header() {
 scan_config() {
   local line trimmed lineno=0 lhs first rest idx name parent current_name
   local key_re='^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*[[:space:]]*='
+  local table_re='^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$'
   local seen_header=0 last_byte
   config_lines=()
   header_at=()
@@ -469,6 +459,9 @@ scan_config() {
       case "$name" in
         *\"*|*"'"*) fail78 "Line ${lineno} has a quoted table header." ;;
       esac
+      if ! [[ "$name" =~ $table_re ]]; then
+        fail78 "Line ${lineno} has a table header this helper cannot read."
+      fi
       parent=${name%%.*}
       idx=$(section_index "$parent")
       if [ "$idx" != "-1" ]; then
@@ -485,9 +478,9 @@ scan_config() {
       case "$name" in
         *\"*|*"'"*) fail78 "Line ${lineno} has a quoted table header." ;;
       esac
-      case "$name" in
-        ""|*[!A-Za-z0-9_.-]*) fail78 "Line ${lineno} has a table header this helper cannot read." ;;
-      esac
+      if ! [[ "$name" =~ $table_re ]]; then
+        fail78 "Line ${lineno} has a table header this helper cannot read."
+      fi
       seen_header=1
       remember_header "$name" "$lineno"
       parent=${name%%.*}
