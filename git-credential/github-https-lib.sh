@@ -71,7 +71,67 @@ github_https_path() {
   host=$(lower "$host")
   host=${host%:443}
   [ "$host" = github.com ] || return 1
-  case "$rest" in */*) printf '%s\n' "$rest"; return 0 ;; *) return 1 ;; esac
+  case "$rest" in
+    */*)
+      [ -n "${rest%%/*}" ] && [ -n "${rest#*/}" ] || return 1
+      printf '%s\n' "$rest"
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# github_remote_path URL: prints "<owner>/<repo...>" for a github.com remote
+# URL in HTTPS (optional user@, optional :443), SSH URL (ssh:// or git+ssh://,
+# optional user@, optional :port), git://, or SCP-like SSH ([user@]github.com:
+# owner/repo) form; returns 1 otherwise.
+github_remote_path() {
+  local LC_ALL=C u=$1 proto host rest
+  case "$u" in
+    *://*)
+      proto=$(lower "${u%%://*}")
+      rest=${u#*://}
+      case "$rest" in */*) ;; *) return 1 ;; esac
+      host=${rest%%/*}
+      rest=${rest#*/}
+      host=${host##*@}
+      host=$(lower "$host")
+      case "$proto" in
+        https)
+          host=${host%:443}
+          ;;
+        ssh|git+ssh|git)
+          case "$host" in
+            *:*)
+              case "${host#*:}" in
+                ''|*[!0-9]*) return 1 ;;
+              esac
+              host=${host%%:*}
+              ;;
+          esac
+          ;;
+        *) return 1 ;;
+      esac
+      [ "$host" = github.com ] || return 1
+      ;;
+    *:*)
+      host=${u%%:*}
+      rest=${u#*:}
+      host=${host##*@}
+      host=$(lower "$host")
+      [ "$host" = github.com ] || return 1
+      rest=${rest#/}
+      ;;
+    *) return 1 ;;
+  esac
+  case "$rest" in
+    */*)
+      [ -n "${rest%%/*}" ] && [ -n "${rest#*/}" ] || return 1
+      printf '%s\n' "$rest"
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
 }
 
 # _probe_filter EXPECTED_ACCOUNT NONCE: reads `git credential fill` stdout,

@@ -20,15 +20,45 @@ set -u
 # config never change the answer; setup and the doctor read the same way.
 gcfg() { (cd / && env -u GIT_DIR -u GIT_WORK_TREE git config --global --includes "$@" 2>/dev/null); }
 
+# True if FILE (following symlinks) is a Groundwork gh-owner-wrapper script.
+# Reads at most 128 bytes so real gh binaries are never scanned.
+is_gh_wrapper() {
+  local f=$1 l1="" l2=""
+  [ -r "$f" ] && [ ! -d "$f" ] || return 1
+  {
+    IFS= read -r l1 || true
+    IFS= read -r l2 || true
+  } <<EOF
+$(dd if="$f" bs=128 count=1 2>/dev/null | tr -d '\0')
+EOF
+  [ "$l1" = "# groundwork-gh-owner-wrapper" ] || [ "$l2" = "# groundwork-gh-owner-wrapper" ]
+}
+
+is_real_gh() {
+  local cand=$1
+  [ -n "$cand" ] && [ ! -d "$cand" ] && [ -x "$cand" ] || return 1
+  ! is_gh_wrapper "$cand"
+}
+
 # gh lookup order: GROUNDWORK_GH, global `groundwork.ghPath`, the mise shim
-# (stable across gh upgrades), then PATH.
+# (stable across gh upgrades), then PATH, skipping any Groundwork gh wrapper.
 gh_path() {
-  local p
+  local p rest dir cand
   for p in "${GROUNDWORK_GH:-}" "$(gcfg --get groundwork.ghPath)" \
-           "$HOME/.local/share/mise/shims/gh"; do
-    if [ -n "$p" ] && [ -x "$p" ]; then printf '%s\n' "$p"; return 0; fi
+           "${HOME:+$HOME/.local/share/mise/shims/gh}"; do
+    if is_real_gh "$p"; then printf '%s\n' "$p"; return 0; fi
   done
-  command -v gh 2>/dev/null
+  rest=${PATH:-}
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *:*) dir=${rest%%:*}; rest=${rest#*:} ;;
+      *)   dir=$rest; rest= ;;
+    esac
+    [ -n "$dir" ] || continue
+    cand="$dir/gh"
+    if is_real_gh "$cand"; then printf '%s\n' "$cand"; return 0; fi
+  done
+  return 1
 }
 
 refuse() {
