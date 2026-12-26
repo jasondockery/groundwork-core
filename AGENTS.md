@@ -19,6 +19,7 @@ Read `README.md` and `AI_THESIS.md` before changing the shared pages.
 - Brave browser policy and the one offered extension have one source in `browser/`. The contract is `docs/browser.md`. The decision record is `docs/decisions/default-browser-brave.md`. Installers stay in the environment repos.
 - An installer that needs administrator permission asks once at the start when a terminal is available. When nobody can enter a password, it sets aside only the steps that need that permission, continues the rest, and retries those steps on the next apply from a terminal. It does not record that partial install as finished. A step later work depends on, such as the Linux packages Homebrew itself needs, stops with a recovery command instead of continuing.
 - Commit identity (no agent attribution, no alternate-account identity) has one contract in `docs/commit-identity.md` and a reference checker in `commit-guard/`. The denylist values live in a user-level file and never in this repo. Hook installation stays in the environment repos.
+- GitHub HTTPS credential routing by repository owner (the `ghaccount.<owner>` map and the credential helper chain, in a Groundwork-owned gitconfig) has one source in `git-credential/`. Environment installers call its setup and doctor scripts with their own owner map; they do not write a second helper.
 - Credential redaction for printed and recorded remote URLs has one contract in `docs/credential-redaction.md`, a reference `redact_url` and shared vectors in `redaction/`. Environment repos run the vectors against their own copy.
 - cliamp provider defaults have one source in `cliamp/`. The contract is `docs/cliamp.md`. The decision record is `docs/decisions/cliamp-provider-defaults.md`. Environment repos install cliamp and the runtime tools and run the helper. This repo does not.
 - Cross-machine clipboard copy/paste (`gw-clip push`/`pull` over Tailscale SSH) has one contract in `docs/clipboard.md` and a reference helper in `clipboard/`. Environment repos install `gw-clip` and OS clipboard packages.
@@ -40,6 +41,7 @@ Read `README.md` and `AI_THESIS.md` before changing the shared pages.
 | `browser/` | Shared Brave default, policy overrides, and the one offered extension. See `browser/README.md`. |
 | `commit-guard/` | Reference commit-msg and pre-push checker plus denylist format. Environment repos wire it into hooks. |
 | `redaction/` | Reference `redact_url` helper and shared credential redaction vectors. See `redaction/README.md`. |
+| `git-credential/` | Owner-routing GitHub credential helper, idempotent HTTPS setup, and doctor check. See `git-credential/README.md`. |
 | `cliamp/` | Shared SoundCloud and Mixcloud defaults and the reference merge helper. See `cliamp/README.md`. |
 | `clipboard/` | Reference `gw-clip` helper for UTF-8 clipboard push/pull over Tailscale SSH. See `clipboard/README.md`. |
 | `resource-watch/` | Shared machine-layer resource watch logic (finding contract, baseline/drift, report/notify, work-repo doctor hook). See `resource-watch/README.md`. |
