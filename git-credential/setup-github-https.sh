@@ -6,12 +6,14 @@
 #
 # Writes exactly two things: the Groundwork-owned file
 # ${XDG_CONFIG_HOME:-~/.config}/groundwork/github-https.gitconfig, regenerated
-# from the arguments (full content to FILE.lock, created exclusively, then one
-# rename), and one include.path line in the global config through
-# `git config --global --add`, only when it is not already included. It also
-# installs the helper to a stable path and sets gh's git_protocol to https.
-# A second run with the same arguments writes nothing. Verify with
-# check-github-https.sh.
+# from the arguments (staged to a temp file and renamed atomically while a
+# single lock guards the whole run), and one include.path line in the global
+# config through `git config --global --add`, only when it is not already
+# included. It also installs the helper to a stable path, sets gh's
+# git_protocol to https when it is not already https, and verifies that no
+# later github.com credential block shadows the owned file and that every
+# mapped owner passes the nonce probe. A second run with the same arguments
+# writes nothing. Verify repos with check-github-https.sh.
 set -eu -o pipefail
 
 here=$(cd "$(dirname "$0")" && pwd -P)
@@ -64,37 +66,62 @@ check_path "$gh" 1
 changed=0
 note() { printf 'setup-github-https: %s\n' "$*"; changed=1; }
 lock=
-trap 'rm -f "$lock"' EXIT
+lock_token=
+tmp=
+cleanup() {
+  [ -n "$tmp" ] && rm -f "$tmp"
+  if [ -n "$lock" ] && [ -n "$lock_token" ] && [ "$lock" -ef "$lock_token" ]; then
+    rm -f "$lock"
+  fi
+  [ -n "$lock_token" ] && rm -f "$lock_token"
+}
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# take_lock PATH: create PATH.lock exclusively, or stop.
+# Acquire a single lock for the whole setup run (file write + include.path)
+# using an atomic hard link to a per-run token file. Because cleanup checks
+# inode identity (-ef), a signal at any point removes our own lock and can
+# never remove a lock owned by another process.
 take_lock() {
-  mkdir -p "$(dirname "$1")"
-  (set -C; : > "$1.lock") 2>/dev/null \
-    || die "$1.lock exists: another setup is running; if none is, run: rm -f $(q "$1.lock")"
+  local dir
+  dir=$(dirname "$1")
+  mkdir -p "$dir"
+  lock_token=$(mktemp "$dir/.setup-lock.XXXXXX")
   lock=$1.lock
+  if ! ln "$lock_token" "$lock" 2>/dev/null; then
+    lock=
+    die "$1.lock exists: another setup is running; if none is, run: rm -f $(q "$1.lock")"
+  fi
 }
 
-# replace PATH: rename the filled lock over PATH when the bytes differ.
-# The lock is forgotten just before mv or rm, so the EXIT trap can never
-# remove a lock another run has taken since.
-replace() {
-  local l=$lock
-  if cmp -s "$l" "$1"; then lock=; rm -f "$l"; else lock=; mv -f "$l" "$1"; note "wrote $1"; fi
+# stage_replace TARGET: compare $tmp against TARGET; rename atomically if different.
+stage_replace() {
+  local t=$tmp
+  if cmp -s "$t" "$1"; then
+    rm -f "$t"
+    tmp=
+  else
+    mv -f "$t" "$1"
+    tmp=
+    note "wrote $1"
+  fi
 }
+
+take_lock "$file"
 
 if [ "$helper" = "$install_dir/owner-credential-helper.sh" ] \
    && ! { cmp -s "$here/owner-credential-helper.sh" "$helper" && [ -x "$helper" ]; }; then
-  take_lock "$helper"
-  cat "$here/owner-credential-helper.sh" >> "$lock"
-  chmod 0755 "$lock"
-  replace "$helper"
+  mkdir -p "$install_dir"
+  tmp=$(mktemp "$install_dir/.owner-credential-helper.XXXXXX")
+  cat "$here/owner-credential-helper.sh" > "$tmp"
+  chmod 0755 "$tmp"
+  stage_replace "$helper"
 fi
 
 # Chain: empty reset (drops osxkeychain or store from wider scopes), the owner
 # helper, then gh's helper for owners with no mapping.
-take_lock "$file"
+tmp=$(mktemp "$(dirname "$file")/.github-https.gitconfig.XXXXXX")
 {
   printf '# Written by groundwork-core git-credential/setup-github-https.sh; rerun it to change.\n'
   printf '[credential "https://github.com"]\n\tuseHttpPath = true\n\thelper =\n\thelper = %s\n' "$helper"
@@ -103,10 +130,14 @@ take_lock "$file"
     printf '[ghaccount]\n'
     for m in "${maps[@]}"; do printf '\t%s = %s\n' "$(lower "${m%%=*}")" "${m#*=}"; done
   fi
-} >> "$lock"
-replace "$file"
+} > "$tmp"
+stage_replace "$file"
 
-"$gh" config set git_protocol https </dev/null
+cur_proto=$(GH_PROMPT_DISABLED=1 "$gh" config get git_protocol </dev/null 2>/dev/null || true)
+if [ "$cur_proto" != https ]; then
+  GH_PROMPT_DISABLED=1 "$gh" config set git_protocol https </dev/null
+  note "set gh git_protocol to https"
+fi
 
 if ! included "$file"; then
   # The file `git config --global` writes: ~/.gitconfig unless only the XDG one exists.
@@ -120,5 +151,24 @@ if ! included "$file"; then
   git config --global --add include.path "$file"
   note "included $file from the global git config"
 fi
+
+if shadow=$(shadowed_after_include "$file"); then
+  die "a later github.com credential block in $shadow shadows $file; move [include] after it or remove the later block" 1
+fi
+
+for m in ${maps[@]+"${maps[@]}"}; do
+  owner=$(lower "${m%%=*}") account=${m#*=}
+  got=$(probe "" "$owner/groundwork-doctor-probe.git" "$account")
+  if [ "$got" != ok ]; then
+    case "$got" in
+      "fallback "*) why="another helper answered with username ${got#fallback } instead of the owner helper" ;;
+      "user "*) why="git credential fill returned username ${got#user } instead of $account" ;;
+      redacted) why="git credential fill returned a non-account username (redacted) instead of $account" ;;
+      quit) why="the owner helper stopped git" ;;
+      *) why="git credential fill returned no username" ;;
+    esac
+    die "verification failed for $owner -> $account: $why; run check-github-https.sh for details" 1
+  fi
+done
 
 [ "$changed" = 1 ] || echo "setup-github-https: nothing changed"

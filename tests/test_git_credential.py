@@ -31,7 +31,12 @@ case "$1 $2" in
   "auth git-credential")
     [ "$3" = get ] || exit 0
     cat >/dev/null; set -- $FAKE_GH_ACCOUNTS; printf 'username=%s\npassword=tok-%s\n' "$1" "$1" ;;
-  "config set") shift 2; echo "$2" > "$FAKE_GH_STATE/proto" ;;
+  "config get")
+    [ "$3" = git_protocol ] && [ -f "$FAKE_GH_STATE/proto" ] && cat "$FAKE_GH_STATE/proto" || exit 1 ;;
+  "config set")
+    shift 2
+    echo "$2" > "$FAKE_GH_STATE/proto"
+    echo "$1=$2" >> "$FAKE_GH_STATE/config-set.log" ;;
   *) exit 2 ;;
 esac
 """
@@ -80,8 +85,8 @@ class GitCredentialTest(unittest.TestCase):
     def git(self, *a, **kw):
         return self.run_("git", *a, **kw)
 
-    def setup(self, *extra, rc=0):
-        r = self.run_(SETUP, "--map", "example-org=work-account", *extra)
+    def setup(self, *extra, rc=0, env=None):
+        r = self.run_(SETUP, "--map", "example-org=work-account", *extra, env=env)
         self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
         return r
 
@@ -97,8 +102,8 @@ class GitCredentialTest(unittest.TestCase):
         self.git("-C", r, "remote", "add", "origin", url)
         return r
 
-    def check(self, *args, rc=None):
-        r = self.run_(CHECK, *args)
+    def check(self, *args, rc=None, env=None):
+        r = self.run_(CHECK, *args, env=env)
         self.assertNotIn("tok-", r.stdout + r.stderr)  # the doctor never prints a token
         if rc is not None:
             self.assertEqual(r.returncode, rc, r.stdout)
@@ -139,9 +144,11 @@ class GitCredentialTest(unittest.TestCase):
         self.assertIn("owner example-org maps to gh account work-account", r.stderr)
         self.assertIn("gh auth login -h github.com", r.stderr)
         self.assertNotIn("tok-", r.stdout + r.stderr)
+        # The doctor reports the logged-out account, while the nonce probe still
+        # proves routing to our helper without calling gh.
         r = self.check(rc=1)
         self.assert_fail_with_fix(r.stdout, "work-account, which is not logged in")
-        self.assert_fail_with_fix(r.stdout, "example-org: the owner helper stopped git")
+        self.assertIn("ok: example-org uses work-account (outside any repository)", r.stdout)
 
     def test_helper_falls_through_only_when_unmapped(self):
         self.setup()
@@ -161,6 +168,11 @@ class GitCredentialTest(unittest.TestCase):
             self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""), stdin)
         r = self.run_(self.installed, "get", input="protocol=HTTPS\nhost=github.com\npath=example-org/r\n\n")
         self.assertIn("password=tok-work-account", r.stdout)
+        # Probe mode returns the mapped account + nonce without calling gh.
+        probe_env = dict(self.env, GROUNDWORK_CREDENTIAL_PROBE="nonce-abc123", FAKE_GH_ACCOUNTS="personal")
+        r = self.run_(self.installed, "get", env=probe_env,
+                      input="protocol=https\nhost=github.com\npath=example-org/r\n\n")
+        self.assertEqual((r.returncode, r.stdout), (0, "username=work-account\npassword=nonce-abc123\n"))
         r = self.run_(self.installed, "store", input="protocol=https\nhost=github.com\npassword=x\n\n")
         self.assertEqual((r.returncode, r.stdout), (0, ""))
         # A config git cannot read fails closed instead of looking unmapped.
@@ -186,17 +198,20 @@ class GitCredentialTest(unittest.TestCase):
         self.assertEqual(self.git("config", "--file", self.owned, "--get-all", KEY).stdout.splitlines(),
                          ["", str(self.installed), f"!{self.gh} auth git-credential"])
         self.assertEqual((self.t / "proto").read_text().strip(), "https")
+        self.assertEqual((self.t / "config-set.log").read_text().splitlines(), ["git_protocol=https"])
         state = [self.gitconfig.read_bytes(), self.owned.read_bytes(), self.installed.stat().st_mtime_ns]
+        # Second run skips gh config set (already https) and writes nothing.
         self.assertIn("nothing changed", self.setup().stdout)
         self.assertEqual([self.gitconfig.read_bytes(), self.owned.read_bytes(),
                           self.installed.stat().st_mtime_ns], state)
+        self.assertEqual((self.t / "config-set.log").read_text().splitlines(), ["git_protocol=https"])
         repo = self.repo("a", "https://github.com/example-org/a.git")
         r = self.check(repo, rc=0)
         self.assertIn(f"ok: example-org uses work-account ({repo})", r.stdout)
-        # A signal while the new file is being written leaves the old one whole.
+        # A signal while the new file is being written leaves the old one whole and no stale lock.
         (self.t / "slow").mkdir()
         (self.t / "slow" / "cmp").write_text(
-            f'#!/bin/sh\ncase "$2" in *.lock) touch "{self.t}/mark"; sleep 2 ;; esac\n'
+            f'#!/bin/sh\ncase "$3" in *.gitconfig) touch "{self.t}/mark"; sleep 2 ;; esac\n'
             f'exec {shutil.which("cmp")} "$@"\n')
         (self.t / "slow" / "cmp").chmod(0o755)
         env = dict(self.env, PATH=f"{self.t / 'slow'}:{self.env['PATH']}")
@@ -211,6 +226,7 @@ class GitCredentialTest(unittest.TestCase):
         self.assertEqual(self.owned.read_bytes(), state[1])
         lock = Path(f"{self.owned}.lock")
         self.assertFalse(lock.exists())
+        self.assertEqual(list(self.owned.parent.glob(".*")), [])
         # A held lock stops setup, names the command to clear it, and is kept.
         lock.write_text("")
         self.assertIn(f"rm -f {lock}", self.setup(rc=1).stderr)
@@ -229,6 +245,83 @@ class GitCredentialTest(unittest.TestCase):
         r = self.check(repo, rc=1)
         self.assert_fail_with_fix(r.stdout, f"returns username personal instead of work-account ({repo})")
         self.assertIn("ok: example-org uses work-account (outside any repository)", r.stdout)
+
+    def test_nonce_probe_shadowing_sanitization_and_real_remotes(self):
+        # H1: mapped account == active gh account, with a gh chain appended after
+        # our include (as `gh auth login` does). Both setup and doctor must fail.
+        self.env["FAKE_GH_ACCOUNTS"] = "work-account personal"
+        self.setup()
+        base = self.gitconfig.read_text()
+        shadow = ('[credential "https://github.com"]\n\thelper =\n'
+                  f'\thelper = !{self.gh} auth git-credential\n')
+        self.gitconfig.write_text(base + shadow)
+        r = self.check(rc=1)
+        self.assert_fail_with_fix(r.stdout, "shadows")
+        self.assert_fail_with_fix(r.stdout, "without the owner helper's probe nonce")
+        r = self.setup(rc=1)
+        self.assertIn("shadows", r.stderr)
+
+        # M1: an earlier [include] section before a later [credential "https://github.com"]
+        # block causes `git config --add include.path` to land above the chain.
+        # Setup must fail rather than report success.
+        self.gitconfig.write_text(
+            f"[include]\n\tpath = {self.t / 'other.gitconfig'}\n" + shadow
+        )
+        r = self.setup(rc=1)
+        self.assertIn("shadows", r.stderr)
+        r = self.check(rc=1)
+        self.assert_fail_with_fix(r.stdout, "shadows")
+
+        # Restore clean global config for remaining checks.
+        self.gitconfig.write_text("[user]\n\tname = Test User\n")
+        self.env["FAKE_GH_ACCOUNTS"] = "personal work-account"
+        self.setup()
+
+        # M2: a helper returning a token-like username (not ^[A-Za-z0-9-]+$)
+        # must be redacted by the doctor.
+        tok_helper = self.t / "bin" / "tok-user-helper"
+        tok_helper.write_text(
+            "#!/bin/sh\ncat >/dev/null\n"
+            "[ \"$1\" = get ] && printf 'username=ghp_SecretToken123\\npassword=x\\n'\n"
+        )
+        tok_helper.chmod(0o755)
+        bad_repo = self.repo("baduser", "https://github.com/example-org/baduser.git")
+        self.git("-C", bad_repo, "config", "credential.https://github.com.helper", "")
+        self.git("-C", bad_repo, "config", "--add", "credential.https://github.com.helper", str(tok_helper))
+        r = self.check(bad_repo, rc=1)
+        self.assertNotIn("ghp_SecretToken123", r.stdout + r.stderr)
+        self.assert_fail_with_fix(r.stdout, "non-account username (redacted)")
+
+        # Low: inside a repo, the doctor probes the repo's real GitHub HTTPS remote,
+        # catching URL-specific credential overrides that a made-up path would miss.
+        real_repo = self.repo("real", "https://github.com/example-org/real-project.git")
+        self.git("-C", real_repo, "config", "credential.https://github.com/example-org/real-project.git.helper", "")
+        self.git("-C", real_repo, "config", "--add",
+                 "credential.https://github.com/example-org/real-project.git.helper",
+                 f"!{self.gh} auth git-credential")
+        r = self.check(real_repo, rc=1)
+        self.assert_fail_with_fix(r.stdout, f"returns username personal instead of work-account ({real_repo})")
+
+        # Low: doctor probe sets GIT_ASKPASS=true so a configured askpass is never invoked.
+        askpass = self.t / "bin" / "fake-askpass"
+        askpass.write_text(f'#!/bin/sh\necho called >> "{self.t}/askpass.log"\nexit 0\n')
+        askpass.chmod(0o755)
+        empty_repo = self.repo("ask", "https://github.com/example-org/ask.git")
+        self.git("-C", empty_repo, "config", "credential.https://github.com.helper", "")
+        self.check(empty_repo, rc=1, env=dict(self.env, GIT_ASKPASS=str(askpass)))
+        self.assertFalse((self.t / "askpass.log").exists())
+
+        # Low: concurrent setups do not duplicate include.path.
+        self.gitconfig.write_text("[user]\n\tname = Test User\n")
+        p1 = subprocess.Popen([str(SETUP), "--map", "example-org=work-account"],
+                              env=self.env, cwd=self.t, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p2 = subprocess.Popen([str(SETUP), "--map", "example-org=work-account"],
+                              env=self.env, cwd=self.t, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p1.communicate(timeout=30)
+        p2.communicate(timeout=30)
+        self.assertIn(0, (p1.returncode, p2.returncode))
+        includes = self.git("config", "--global", "--get-all", "include.path").stdout.splitlines()
+        self.assertEqual(includes.count(str(self.owned)), 1, includes)
 
     def test_managed_global_config(self):
         # A symlinked (stowed or managed) global file is never written.

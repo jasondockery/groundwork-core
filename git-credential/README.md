@@ -63,10 +63,13 @@ Setup writes exactly two things:
    	example-org = work-account
    ```
 
-   The content goes to `<file>.lock`, created exclusively, and is renamed over
-   the file only when the bytes differ. Ctrl+C or SIGTERM stops before the
-   rename, so the old file stays whole. A second setup that finds the lock
-   stops and prints the `rm -f` for a stale one.
+   The content is staged to a temp file and renamed over the target only when
+   the bytes differ, while a single hard-linked `<file>.lock` guards the whole
+   run (file writes and the `include.path` update). Ctrl+C or SIGTERM stops
+   before the rename and cleans up only its own lock, so the old file stays
+   whole and no stale lock is left behind. A second concurrent setup that finds
+   the lock stops and prints the `rm -f` for a stale one, so concurrent runs
+   cannot duplicate the include line.
 2. **One include line**, `include.path = <that file>`, added with
    `git config --global --add` (git's own locked writer) only when the global
    config does not already include it. When the global file is a symlink or
@@ -75,9 +78,12 @@ Setup writes exactly two things:
 
 It also installs the helper to
 `${XDG_DATA_HOME:-~/.local/share}/groundwork/git-credential/owner-credential-helper.sh`
-(mode 0755, skipped when the bytes match; `--helper PATH` uses another one) and
-runs `gh config set git_protocol https`. A second run with the same arguments
-writes nothing and says so. Setup does not verify; run the doctor.
+(mode 0755, skipped when the bytes match; `--helper PATH` uses another one),
+sets `gh config set git_protocol https` only when `git_protocol` is not already
+`https`, and verifies that no later `[credential "https://github.com"]` block
+after the include shadows the owned file and that every mapped owner passes the
+nonce probe. A second run with the same arguments writes nothing and says so.
+Run the doctor to verify repositories too.
 
 The empty `helper =` resets the helper list, so a helper from a wider scope
 cannot answer first. On macOS that is the `osxkeychain` helper Apple's and
@@ -128,19 +134,26 @@ core/git-credential/check-github-https.sh --root ~/code ~/worktrees/repo/lane
 
 The doctor asks git instead of modelling git's config rules. It checks:
 
-- the owned file is included from the global config;
+- the owned file is included from the global config, and no later
+  `[credential "https://github.com"]` block after the include shadows it;
 - the helper the owned file names exists and is executable;
 - every mapped account is logged in to gh (only account names are read from
   `gh auth status`; its text is never printed);
-- routing: for each mapped owner, `git credential fill` for
-  `https://github.com/<owner>/groundwork-doctor-probe.git` returns the mapped
-  account, run outside any repository and again inside each repository given
-  or found up to three levels under each `--root`, so local config and
-  `includeIf` count. Only the returned username is kept and printed; the
-  password is dropped inside the pipe. `fill` stores nothing, and the doctor
-  never calls `approve` or `reject`. It does run the configured helpers, which
-  may have side effects such as a keychain prompt; the reset in the chain keeps
-  earlier helpers out.
+- routing: for each mapped owner, `git credential fill` in nonce-probe mode
+  (`GROUNDWORK_CREDENTIAL_PROBE=<nonce>`, with `GIT_TERMINAL_PROMPT=0`,
+  `GIT_ASKPASS=true`, and `GCM_INTERACTIVE=never`) must return the mapped
+  account and the exact probe nonce. In probe mode the owner helper answers
+  without calling `gh`, so a fallback helper cannot pass even when the mapped
+  account is also the active `gh` account. The doctor probes outside any
+  repository (`https://github.com/<owner>/groundwork-doctor-probe.git`) and
+  again inside each repository given or found up to three levels under each
+  `--root`, using the repository's real GitHub HTTPS remote paths where
+  present. Only usernames matching `^[A-Za-z0-9-]+$` are ever printed; any
+  other username is redacted, and any real password from a fallback helper is
+  never stored or printed. `fill` stores nothing, and the doctor never calls
+  `approve` or `reject`. It does run the configured helpers, which may have
+  side effects such as a keychain prompt; the reset in the chain keeps earlier
+  helpers out.
 
 Anything that overrides the owned file, such as a later `useHttpPath = false`
 or a leftover chain from `gh auth setup-git`, shows up as the wrong username,

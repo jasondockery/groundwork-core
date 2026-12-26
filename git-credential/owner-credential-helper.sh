@@ -66,6 +66,14 @@ get() {
     return 0
   }
   case "$account" in ''|-*|*[!A-Za-z0-9-]*) refuse "$owner" "$account" "that is not an account name"; return 0 ;; esac
+  # Probe mode: return the mapped account and the caller's nonce without
+  # calling gh, so setup and the doctor can prove this helper answered.
+  if [ -n "${GROUNDWORK_CREDENTIAL_PROBE:-}" ]; then
+    case "$GROUNDWORK_CREDENTIAL_PROBE" in
+      *[!A-Za-z0-9_-]*) ;;
+      *) printf 'username=%s\npassword=%s\n' "$account" "$GROUNDWORK_CREDENTIAL_PROBE"; return 0 ;;
+    esac
+  fi
   gh=$(gh_path) || { refuse "$owner" "$account" "gh was not found"; return 0; }
   token=$(GH_PROMPT_DISABLED=1 "$gh" auth token -h github.com -u "$account" </dev/null 2>/dev/null) || token=
   case "$token" in ''|*[[:space:]]*) refuse "$owner" "$account" "gh has no token for it"; return 0 ;; esac
