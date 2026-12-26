@@ -513,15 +513,69 @@ class GitCredentialTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", expected_tok), flag_args)
 
-        # Value-taking flags consume their value so repo-like text is not parsed as -R/--repo.
+        # Unambiguous value-taking flags consume their value so repo-like text is not parsed as -R/--repo.
         for flag_args in (
             ["pr", "create", "--title", "-R SWORPS/sworps-mono"],
             ["pr", "create", "-b", "--repo=SWORPS/sworps-mono"],
-            ["pr", "comment", "-m", "-R=SWORPS/sworps-mono"],
+            ["pr", "comment", "--message", "-R=SWORPS/sworps-mono"],
         ):
             res, rec = self._run_wrapper("gh", *flag_args, cwd=personal_ssh, env=wrap_env)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", "tok-jasondockery"), flag_args)
+
+        # Boolean short flags (-s, -a, -f, etc.) must NOT drop routing or swallow -R.
+        for bool_args in (
+            ["pr", "merge", "79", "-s"],
+            ["pr", "review", "79", "-a"],
+            ["pr", "create", "-f"],
+        ):
+            res, rec = self._run_wrapper("gh", *bool_args, cwd=sworps_repo, env=wrap_env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", "tok-jdocker8"), bool_args)
+        res, rec = self._run_wrapper("gh", "pr", "merge", "79", "-s", "-R", "SWORPS/sworps-mono",
+                                     cwd=personal_ssh, env=wrap_env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", "tok-jdocker8"))
+
+        # Cross-repo explicit targets in argv override cwd origin (even from a SWORPS repo).
+        for xrepo_args in (
+            ["pr", "view", "https://github.com/jasondockery/roost/pull/103"],
+            ["repo", "view", "https://github.com/jasondockery/roost"],
+            ["issue", "view", "git@github.com:jasondockery/roost.git"],
+            ["api", "repos/jasondockery/roost/pulls"],
+            ["api", "/repos/jasondockery/roost/pulls"],
+            ["api", "/orgs/jasondockery/repos"],
+            ["api", "/users/jasondockery"],
+            ["repo", "view", "jasondockery/roost"],
+            ["repo", "list", "jasondockery"],
+            ["repo", "clone", "jasondockery/roost"],
+            ["repo", "fork", "jasondockery/roost"],
+            ["search", "prs", "--owner", "jasondockery"],
+            ["search", "prs", "--owner=jasondockery"],
+        ):
+            res, rec = self._run_wrapper("gh", *xrepo_args, cwd=sworps_repo, env=wrap_env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", "tok-jasondockery"), xrepo_args)
+
+        # `gh api repos/{owner}/{repo}` placeholder still falls back to cwd origin.
+        res, rec = self._run_wrapper("gh", "api", "repos/{owner}/{repo}/pulls", cwd=sworps_repo, env=wrap_env)
+        self.assertEqual((rec["GH_TOKEN_SET"], rec["GH_TOKEN_VAL"]), ("1", "tok-jdocker8"))
+
+        # Conflicting explicit targets, unmapped explicit targets (including leading-digit
+        # owners like 1password), and global non-repo commands without an explicit owner
+        # pass through without falling back to cwd origin.
+        for pt_args in (
+            ["pr", "view", "https://github.com/jasondockery/a/pull/1", "https://github.com/SWORPS/b/pull/2"],
+            ["repo", "view", "other-org/lib"],
+            ["repo", "view", "1password/op"],
+            ["repo", "view", "37signals/basecamp"],
+            ["search", "prs", "fix"],
+            ["gist", "list"],
+            ["status"],
+        ):
+            res, rec = self._run_wrapper("gh", *pt_args, cwd=sworps_repo, env=wrap_env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(rec["GH_TOKEN_SET"], "", pt_args)
 
         # GH_HOST and --hostname targeting non-github.com hosts pass through untouched.
         for host in ("acme.ghe.com", "github.localhost"):

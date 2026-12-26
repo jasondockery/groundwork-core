@@ -191,12 +191,23 @@ changing `gh`'s active account:
 3. **`gh auth ...` always passes through**: `gh auth status`, `gh auth login`,
    `gh auth token`, `gh auth switch`, etc. are always `exec`d directly to the
    real `gh` with no token injection.
-4. **Owner resolution**: follows `gh` precedence (`-R`/`--repo` > `GH_REPO` >
-   the current repository's `origin` remote). `-R`/`--repo` accepts
-   `[HOST/]OWNER/REPO` or a GitHub HTTPS/SSH URL (including `-R=OWNER/REPO`,
-   stopping at `--` and consuming values of common value-taking flags so
-   values like `--title "-R x"` are not mistaken for repo flags). When
-   `-R`/`--repo` or `GH_REPO` is set, it never falls back to `origin`.
+4. **Owner resolution**: follows precedence
+   `-R`/`--repo` > `GH_REPO` > explicit target in argv > (repo-scoped commands
+   only) the current repository's `origin` remote:
+   - `-R`/`--repo` accepts `[HOST/]OWNER/REPO` or a GitHub HTTPS/SSH URL
+     (including `-R=OWNER/REPO`, stopping at `--` and consuming values only of
+     unambiguous value-taking flags so boolean short flags like `-s`/`-a`/`-f`
+     are never misread).
+   - Explicit argv targets recognized before falling back to `origin`:
+     positional GitHub URLs (`https://github.com/<owner>/...` or SSH forms),
+     `gh api [/]repos/<owner>/...`, `/orgs/<owner>/...`, `/users/<owner>/...`,
+     `gh repo <subcmd> <owner>[/<repo>]` (including `gh repo list <owner>`),
+     and `--owner <owner>` / `--owner=<owner>`. If multiple explicit targets
+     disagree on owner, or an explicit target is unmapped or non-`github.com`,
+     the wrapper passes through without falling back to `origin`.
+   - Global non-repo commands (`gh search ...`, `gh gist ...`, `gh status`)
+     never fall back to the current directory's `origin` remote when no
+     explicit owner/repo/URL is given; they pass through unchanged.
 5. **Global-only map lookup**: looks up `ghaccount.<owner>` (case-insensitive)
    with `git config --global --includes` from outside any repository, so a
    repository's local `.git/config` or `includeIf` cannot choose the account.
