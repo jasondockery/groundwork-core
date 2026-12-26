@@ -18,7 +18,7 @@ Try the check on a terminal: run `git filter-repo -h`. Stop unless the help text
 
 ## Tool contract for environment repos
 
-An environment repo that offers the tool follows `skills/developer-tool-change/SKILL.md`. The contract is data for that repo to implement. This repository ships no installer.
+An environment repo that offers the tool follows `skills/runtime-and-cli/SKILL.md`. The contract is data for that repo to implement. This repository ships no installer.
 
 - Purpose-aware: the tool is optional and tied to this one purpose. It is not in any default package list, shell profile, or bootstrap path.
 - Per-user: it installs into the user's home, with no root and no administrator prompt. A system package manager that needs root is not the default route, even where it carries the package.

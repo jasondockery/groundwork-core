@@ -28,4 +28,4 @@ jobs:
       - name: Python tests
         run: python3 -I -m unittest discover -s tests
       - name: Compass projection
-        run: node .compass/check-projection.mjs
+        run: node .compass/check-compass.mjs
