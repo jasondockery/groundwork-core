@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -328,12 +329,31 @@ class ResourceWatchTest(unittest.TestCase):
         self.assertEqual(res_fail.status, "failed")
         self.assertIn("2", res_fail.note or "")
 
-        # 3. Timed-out command.
+        # 3. Timed-out command reaps the entire process group (no PPID=1 grandchild orphan).
+        child_pid_file = self.home / "grandchild.pid"
+        spawn_grandchild = (
+            "import subprocess, sys, time; "
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            f"open({str(child_pid_file)!r}, 'w').write(str(p.pid)); "
+            "time.sleep(30)"
+        )
         res_to = rw.run_work_repo_doctor_hook(
-            [sys.executable, "-c", "import time; time.sleep(2)"],
-            timeout_seconds=0.1,
+            [sys.executable, "-c", spawn_grandchild],
+            timeout_seconds=0.3,
         )
         self.assertEqual(res_to.status, "timeout")
+        if os.name == "posix" and child_pid_file.exists():
+            grandchild_pid = int(child_pid_file.read_text().strip())
+            deadline = time.monotonic() + 2.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(grandchild_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            self.assertFalse(alive, f"grandchild PID {grandchild_pid} survived timeout as orphan")
 
         # 4. Invalid JSON.
         res_bad = rw.run_work_repo_doctor_hook([sys.executable, "-c", "print('not-json')"])

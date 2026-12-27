@@ -13,6 +13,25 @@
 # doubt. Never prints tokens.
 set -u
 
+# Fail-closed re-entry circuit breaker (zero child spawns).
+# GROUNDWORK_GH_WRAPPER_SEEN=1 is set on internal probes/lookups (e.g. token
+# fetch, mise which) so they can never re-enter the wrapper. Final exec of
+# real_gh does NOT export GROUNDWORK_GH_WRAPPER_SEEN=1 (so legitimate nested
+# gh calls and git credential lookups continue to work), and instead increments
+# GROUNDWORK_GH_WRAPPER_DEPTH to bound any misconfigured wrapper<->shim loop.
+if [ "${GROUNDWORK_GH_WRAPPER_SEEN:-}" = "1" ]; then
+  printf 'gh-owner-wrapper: re-entry detected (GROUNDWORK_GH_WRAPPER_SEEN=1)\n' >&2
+  exit 127
+fi
+_gw_depth=${GROUNDWORK_GH_WRAPPER_DEPTH:-0}
+case "$_gw_depth" in
+  0|1|2|3|4) ;;
+  *)
+    printf 'gh-owner-wrapper: re-entry depth limit reached (GROUNDWORK_GH_WRAPPER_DEPTH=%s)\n' "$_gw_depth" >&2
+    exit 127
+    ;;
+esac
+
 # Read global git config from outside any repository, so a repo's local config
 # or includeIf can never choose the account or gh binary.
 gcfg() { (cd / && env -u GIT_DIR -u GIT_WORK_TREE git config --global --includes "$@" 2>/dev/null); }
@@ -20,6 +39,10 @@ gcfg() { (cd / && env -u GIT_DIR -u GIT_WORK_TREE git config --global --includes
 lower() { LC_ALL=C printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'; }
 
 self=${BASH_SOURCE[0]:-$0}
+case "$self" in
+  */*) self_dir=${self%/*}; [ -n "$self_dir" ] || self_dir=/ ;;
+  *)   self_dir=. ;;
+esac
 
 # True if FILE (following symlinks) is a Groundwork gh-owner-wrapper script.
 # Reads at most 128 bytes so real gh binaries are never scanned.
@@ -37,7 +60,11 @@ EOF
 
 is_real_gh() {
   local cand=$1
-  [ -n "$cand" ] && [ ! -d "$cand" ] && [ -x "$cand" ] || return 1
+  case "$cand" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  [ ! -d "$cand" ] && [ -x "$cand" ] || return 1
   if [ -n "$self" ] && [ "$cand" -ef "$self" ]; then
     return 1
   fi
@@ -66,7 +93,7 @@ resolve_mise_shim() {
     fi
   done
   if command -v mise >/dev/null 2>&1; then
-    bin=$(mise which gh </dev/null 2>/dev/null) || bin=
+    bin=$(GROUNDWORK_GH_WRAPPER_SEEN=1 mise which gh </dev/null 2>/dev/null) || bin=
     if is_real_gh "$bin"; then
       case "$bin" in
         */mise/shims/gh) ;;
@@ -78,13 +105,26 @@ resolve_mise_shim() {
 }
 
 # Resolve real gh in the same order as owner-credential-helper.sh gh-path:
-# GROUNDWORK_GH, global groundwork.ghPath, mise shim (preferring its underlying
-# installed binary over the shim), then PATH, skipping this wrapper and any
-# other Groundwork wrapper copy wherever it appears.
+# GROUNDWORK_GH (absolute only), global groundwork.ghPath (absolute only),
+# mise shim (preferring its underlying installed binary over the shim),
+# trusted system locations, then absolute PATH entries strictly AFTER
+# dirname "$self" (or after the first Groundwork wrapper on PATH if self is
+# not on PATH), skipping this wrapper and any other Groundwork wrapper copy.
 find_real_gh() {
-  local p rest dir cand
+  local p rest dir cand anchor_found=0 anchor_is_self=0 after_anchor=0
   for p in "${GROUNDWORK_GH:-}" "$(gcfg --get groundwork.ghPath)" \
            "${HOME:+$HOME/.local/share/mise/shims/gh}"; do
+    if is_real_gh "$p"; then
+      resolve_mise_shim "$p"
+      return 0
+    fi
+  done
+  rest=${GROUNDWORK_GH_TRUSTED_PATHS-/opt/homebrew/bin/gh:/home/linuxbrew/.linuxbrew/bin/gh:/usr/local/bin/gh:/usr/bin/gh}
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *:*) p=${rest%%:*}; rest=${rest#*:} ;;
+      *)   p=$rest; rest= ;;
+    esac
     if is_real_gh "$p"; then
       resolve_mise_shim "$p"
       return 0
@@ -96,7 +136,54 @@ find_real_gh() {
       *:*) dir=${rest%%:*}; rest=${rest#*:} ;;
       *)   dir=$rest; rest= ;;
     esac
-    [ -n "$dir" ] || continue
+    case "$dir" in
+      /*) ;;
+      *) continue ;;
+    esac
+    if [ -n "$self_dir" ] && [ "$dir" -ef "$self_dir" ]; then
+      anchor_found=1
+      anchor_is_self=1
+      break
+    fi
+  done
+  if [ "$anchor_found" = 0 ]; then
+    rest=${PATH:-}
+    while [ -n "$rest" ]; do
+      case "$rest" in
+        *:*) dir=${rest%%:*}; rest=${rest#*:} ;;
+        *)   dir=$rest; rest= ;;
+      esac
+      case "$dir" in
+        /*) ;;
+        *) continue ;;
+      esac
+      if is_gh_wrapper "$dir/gh"; then
+        anchor_found=1
+        break
+      fi
+    done
+  fi
+  [ "$anchor_found" = 1 ] || after_anchor=1
+  rest=${PATH:-}
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *:*) dir=${rest%%:*}; rest=${rest#*:} ;;
+      *)   dir=$rest; rest= ;;
+    esac
+    case "$dir" in
+      /*) ;;
+      *) continue ;;
+    esac
+    if [ "$after_anchor" = 0 ]; then
+      if [ "$anchor_is_self" = 1 ]; then
+        if [ "$dir" -ef "$self_dir" ]; then
+          after_anchor=1
+        fi
+      elif is_gh_wrapper "$dir/gh"; then
+        after_anchor=1
+      fi
+      continue
+    fi
     cand="$dir/gh"
     if is_real_gh "$cand"; then
       resolve_mise_shim "$cand"
@@ -241,19 +328,23 @@ real_gh=$(find_real_gh) || {
   exit 127
 }
 
+exec_real_gh() {
+  GROUNDWORK_GH_WRAPPER_DEPTH=$((_gw_depth + 1)) exec "$real_gh" "$@"
+}
+
 # Respect explicit environment tokens without modification.
 if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
-  exec "$real_gh" "$@"
+  exec_real_gh "$@"
 fi
 
 # Never inject a github.com token when GH_HOST targets another host.
 if [ -n "${GH_HOST:-}" ] && [ "$(lower "$GH_HOST")" != github.com ]; then
-  exec "$real_gh" "$@"
+  exec_real_gh "$@"
 fi
 
 # No arguments: pass through cleanly.
 if [ $# -eq 0 ]; then
-  exec "$real_gh"
+  exec_real_gh
 fi
 
 # Scan argv for subcommand, -R/--repo, --hostname, --owner, and positional
@@ -420,13 +511,13 @@ done
 # Always pass through `gh auth ...`, flag-only invocations, trailing
 # -R/--repo/--hostname/--owner flags, or explicit non-github.com --hostname.
 if [ "$first_cmd" = auth ] || [ -z "$first_cmd" ]; then
-  exec "$real_gh" "$@"
+  exec_real_gh "$@"
 fi
 case "$skip_kind" in
-  repo|host|owner) exec "$real_gh" "$@" ;;
+  repo|host|owner) exec_real_gh "$@" ;;
 esac
 if [ -n "$host_arg" ] && [ "$(lower "$host_arg")" != github.com ]; then
-  exec "$real_gh" "$@"
+  exec_real_gh "$@"
 fi
 
 # Extract explicit target owners from command-specific positional arguments.
@@ -498,34 +589,34 @@ fi
 # Precedence: -R/--repo > GH_REPO > explicit target in argv > (repo-scoped only) cwd origin.
 owner=
 if [ "$repo_seen" = 1 ]; then
-  owner=$(owner_from_repo_arg "$repo_arg") || exec "$real_gh" "$@"
+  owner=$(owner_from_repo_arg "$repo_arg") || exec_real_gh "$@"
 elif [ -n "${GH_REPO:-}" ]; then
-  owner=$(owner_from_repo_arg "$GH_REPO") || exec "$real_gh" "$@"
+  owner=$(owner_from_repo_arg "$GH_REPO") || exec_real_gh "$@"
 elif [ "$explicit_seen" = 1 ]; then
-  [ "$explicit_conflict" = 0 ] && [ -n "$explicit_owner" ] || exec "$real_gh" "$@"
+  [ "$explicit_conflict" = 0 ] && [ -n "$explicit_owner" ] || exec_real_gh "$@"
   owner=$explicit_owner
 else
   # Global / authenticated-user commands never fall back to cwd origin.
   case "$first_cmd" in
-    search|gist|status|org|project|ssh-key|gpg-key) exec "$real_gh" "$@" ;;
+    search|gist|status|org|project|ssh-key|gpg-key) exec_real_gh "$@" ;;
   esac
   if [ "$first_cmd" = repo ]; then
     case "$second_pos" in
-      list|ls|create|new|gitignore|license) exec "$real_gh" "$@" ;;
+      list|ls|create|new|gitignore|license) exec_real_gh "$@" ;;
     esac
   fi
-  origin_url=$(git remote get-url origin 2>/dev/null) || exec "$real_gh" "$@"
-  owner=$(owner_from_url "$origin_url") || exec "$real_gh" "$@"
+  origin_url=$(git remote get-url origin 2>/dev/null) || exec_real_gh "$@"
+  owner=$(owner_from_url "$origin_url") || exec_real_gh "$@"
 fi
 
-valid_owner "$owner" || exec "$real_gh" "$@"
+valid_owner "$owner" || exec_real_gh "$@"
 
-account=$(gcfg --get "ghaccount.$owner") || exec "$real_gh" "$@"
-valid_account "$account" || exec "$real_gh" "$@"
+account=$(gcfg --get "ghaccount.$owner") || exec_real_gh "$@"
+valid_account "$account" || exec_real_gh "$@"
 
-token=$(GH_PROMPT_DISABLED=1 "$real_gh" auth token --hostname github.com --user "$account" </dev/null 2>/dev/null) || exec "$real_gh" "$@"
+token=$(GROUNDWORK_GH_WRAPPER_SEEN=1 GH_PROMPT_DISABLED=1 "$real_gh" auth token --hostname github.com --user "$account" </dev/null 2>/dev/null) || exec_real_gh "$@"
 case "$token" in
-  ''|*[[:space:]]*) exec "$real_gh" "$@" ;;
+  ''|*[[:space:]]*) exec_real_gh "$@" ;;
 esac
 
-GH_TOKEN="$token" exec "$real_gh" "$@"
+GH_TOKEN="$token" exec_real_gh "$@"

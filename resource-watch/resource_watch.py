@@ -18,6 +18,7 @@ import json
 import math
 import os
 import shlex
+import signal
 import statistics
 import subprocess
 import sys
@@ -245,6 +246,55 @@ class WorkRepoDoctorResult:
     note: str | None = None
 
 
+def _kill_process_group(pid: int) -> None:
+    """Freeze then force-kill a subprocess's entire process group (no PPID=1 orphans)."""
+    if hasattr(os, "killpg"):
+        for sig in (getattr(signal, "SIGSTOP", None), getattr(signal, "SIGKILL", None)):
+            if sig is None:
+                continue
+            try:
+                os.killpg(pid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+
+
+def _run_bounded_subprocess(
+    command: list[str],
+    *,
+    cwd: str | None = None,
+    input_text: str | None = None,
+    timeout_seconds: float,
+) -> subprocess.CompletedProcess[str]:
+    """Run COMMAND in its own process group and reap the whole group on timeout."""
+    timeout = max(0.1, float(timeout_seconds))
+    popen_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "stdin": subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(command, **popen_kwargs)
+    try:
+        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _kill_process_group(proc.pid)
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=1.0)
+        except Exception:
+            pass
+        raise exc
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
 def run_work_repo_doctor_hook(
     command: list[str] | None,
     *,
@@ -263,15 +313,10 @@ def run_work_repo_doctor_hook(
         return WorkRepoDoctorResult(status="not_configured", findings=[], excluded_roots=[], note=None)
 
     try:
-        proc = subprocess.run(
+        proc = _run_bounded_subprocess(
             command,
             cwd=cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=max(0.1, float(timeout_seconds)),
-            check=False,
+            timeout_seconds=timeout_seconds,
         )
     except (FileNotFoundError, PermissionError, OSError):
         return WorkRepoDoctorResult(
@@ -1035,15 +1080,10 @@ def dispatch_notifications(
         return None
     payload = json.dumps({"schema_version": CORE_SCHEMA_VERSION, "findings": to_notify})
     try:
-        proc = subprocess.run(
+        proc = _run_bounded_subprocess(
             notify_cmd,
-            input=payload,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=max(0.1, float(timeout_seconds)),
-            check=False,
+            input_text=payload,
+            timeout_seconds=timeout_seconds,
         )
     except (FileNotFoundError, PermissionError, OSError):
         return "Notifier hook command was missing or not executable; findings remain in latest-report.json."

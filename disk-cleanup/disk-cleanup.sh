@@ -620,7 +620,8 @@ dc_group_alive() {
   awk -v wanted="$1" '$1 == wanted && $2 !~ /^Z/ { found = 1 } END { exit !found }' <<<"$snapshot"
 }
 
-# TERM, a short grace, then KILL. Returns 1 when the group could not be confirmed gone.
+# TERM, a short grace, then STOP -> KILL on the whole process group. Returns 1
+# when the group could not be confirmed gone.
 dc_stop_group() {
   local group="$1" try
   # Otherwise this shell prints its own raw line about the job it is about to kill.
@@ -631,6 +632,8 @@ dc_stop_group() {
     sleep 0.1 2>/dev/null || /bin/sleep 0.1 2>/dev/null || true
   done
   if dc_group_alive "$group"; then
+    # Freeze the entire group before SIGKILL so no member can fork out of the kill wave.
+    kill -STOP -- "-$group" 2>/dev/null || true
     kill -KILL -- "-$group" 2>/dev/null || true
     for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
       dc_group_alive "$group" || break
