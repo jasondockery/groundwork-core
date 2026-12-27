@@ -16,9 +16,35 @@
 # is read, never a repository's own config.
 set -u
 
+# Fail-closed re-entry circuit breaker (zero child spawns).
+# On `get`, emit `quit=1` so git stops instead of falling through to the next
+# credential helper (fail closed). Keep `gh-path` stdout empty on trip.
+# Wrapper allows depth 0..4 and execs real_gh at depth 1..5, so the helper
+# accepts 0..5 (a git HTTPS lookup inside the 5th nested gh still succeeds).
+if [ "${GROUNDWORK_GH_WRAPPER_SEEN:-}" = "1" ]; then
+  printf 'owner-credential-helper: re-entry detected (GROUNDWORK_GH_WRAPPER_SEEN=1)\n' >&2
+  [ "${1:-}" = get ] && printf 'quit=1\n'
+  exit 127
+fi
+_gw_depth=${GROUNDWORK_GH_WRAPPER_DEPTH:-0}
+case "$_gw_depth" in
+  0|1|2|3|4|5) ;;
+  *)
+    printf 'owner-credential-helper: re-entry depth limit reached (GROUNDWORK_GH_WRAPPER_DEPTH=%s)\n' "$_gw_depth" >&2
+    [ "${1:-}" = get ] && printf 'quit=1\n'
+    exit 127
+    ;;
+esac
+
 # Read from outside any repository, so includeIf and a repository's own
 # config never change the answer; setup and the doctor read the same way.
 gcfg() { (cd / && env -u GIT_DIR -u GIT_WORK_TREE git config --global --includes "$@" 2>/dev/null); }
+
+self=${BASH_SOURCE[0]:-$0}
+case "$self" in
+  */*) self_dir=${self%/*}; [ -n "$self_dir" ] || self_dir=/ ;;
+  *)   self_dir=. ;;
+esac
 
 # True if FILE (following symlinks) is a Groundwork gh-owner-wrapper script.
 # Reads at most 128 bytes so real gh binaries are never scanned.
@@ -36,7 +62,14 @@ EOF
 
 is_real_gh() {
   local cand=$1
-  [ -n "$cand" ] && [ ! -d "$cand" ] && [ -x "$cand" ] || return 1
+  case "$cand" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  [ ! -d "$cand" ] && [ -x "$cand" ] || return 1
+  if [ -n "$self" ] && [ "$cand" -ef "$self" ]; then
+    return 1
+  fi
   ! is_gh_wrapper "$cand"
 }
 
@@ -62,7 +95,7 @@ resolve_mise_shim() {
     fi
   done
   if command -v mise >/dev/null 2>&1; then
-    bin=$(mise which gh </dev/null 2>/dev/null) || bin=
+    bin=$(GROUNDWORK_GH_WRAPPER_SEEN=1 mise which gh </dev/null 2>/dev/null) || bin=
     if is_real_gh "$bin"; then
       case "$bin" in
         */mise/shims/gh) ;;
@@ -73,22 +106,102 @@ resolve_mise_shim() {
   printf '%s\n' "$cand"
 }
 
-# gh lookup order: GROUNDWORK_GH, global `groundwork.ghPath`, the mise shim
-# (preferring its underlying installed binary over the shim), then PATH,
-# skipping any Groundwork gh wrapper.
+# gh lookup order: GROUNDWORK_GH (absolute only), global `groundwork.ghPath`
+# (absolute only), the mise shim (preferring its underlying installed binary
+# over the shim), trusted system locations, then absolute PATH entries strictly
+# AFTER an anchor directory (--after-dir DIR, dirname "$self", or the first
+# Groundwork wrapper on PATH). If no anchor is on PATH, fail closed (return 1)
+# rather than scanning PATH from the front.
+_dir_matches_anchor() {
+  local dir=$1 anchor=$2
+  [ -n "$anchor" ] || return 1
+  if [ -d "$anchor" ] && [ "$dir" -ef "$anchor" ]; then
+    return 0
+  fi
+  [ "${dir%/}" = "${anchor%/}" ]
+}
+
 gh_path() {
-  local p rest dir cand
+  local anchor_dir="" p rest dir cand anchor_found=0 anchor_mode="" after_anchor=0
+  if [ "${1:-}" = "--after-dir" ]; then
+    anchor_dir=${2:-}
+  fi
   for p in "${GROUNDWORK_GH:-}" "$(gcfg --get groundwork.ghPath)" \
            "${HOME:+$HOME/.local/share/mise/shims/gh}"; do
     if is_real_gh "$p"; then resolve_mise_shim "$p"; return 0; fi
   done
+  rest=${GROUNDWORK_GH_TRUSTED_PATHS-/opt/homebrew/bin/gh:/home/linuxbrew/.linuxbrew/bin/gh:/usr/local/bin/gh:/usr/bin/gh}
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *:*) p=${rest%%:*}; rest=${rest#*:} ;;
+      *)   p=$rest; rest= ;;
+    esac
+    if is_real_gh "$p"; then resolve_mise_shim "$p"; return 0; fi
+  done
+  if [ -n "$anchor_dir" ]; then
+    rest=${PATH:-}
+    while [ -n "$rest" ]; do
+      case "$rest" in
+        *:*) dir=${rest%%:*}; rest=${rest#*:} ;;
+        *)   dir=$rest; rest= ;;
+      esac
+      case "$dir" in /*) ;; *) continue ;; esac
+      if _dir_matches_anchor "$dir" "$anchor_dir"; then
+        anchor_found=1
+        anchor_mode=arg
+        break
+      fi
+    done
+  fi
+  if [ "$anchor_found" = 0 ]; then
+    rest=${PATH:-}
+    while [ -n "$rest" ]; do
+      case "$rest" in
+        *:*) dir=${rest%%:*}; rest=${rest#*:} ;;
+        *)   dir=$rest; rest= ;;
+      esac
+      case "$dir" in /*) ;; *) continue ;; esac
+      if [ -n "$self_dir" ] && [ "$dir" -ef "$self_dir" ]; then
+        anchor_found=1
+        anchor_mode=self
+        break
+      fi
+    done
+  fi
+  if [ "$anchor_found" = 0 ]; then
+    rest=${PATH:-}
+    while [ -n "$rest" ]; do
+      case "$rest" in
+        *:*) dir=${rest%%:*}; rest=${rest#*:} ;;
+        *)   dir=$rest; rest= ;;
+      esac
+      case "$dir" in /*) ;; *) continue ;; esac
+      if is_gh_wrapper "$dir/gh"; then
+        anchor_found=1
+        anchor_mode=wrapper
+        break
+      fi
+    done
+  fi
+  [ "$anchor_found" = 1 ] || return 1
   rest=${PATH:-}
   while [ -n "$rest" ]; do
     case "$rest" in
       *:*) dir=${rest%%:*}; rest=${rest#*:} ;;
       *)   dir=$rest; rest= ;;
     esac
-    [ -n "$dir" ] || continue
+    case "$dir" in
+      /*) ;;
+      *) continue ;;
+    esac
+    if [ "$after_anchor" = 0 ]; then
+      case "$anchor_mode" in
+        arg)     _dir_matches_anchor "$dir" "$anchor_dir" && after_anchor=1 ;;
+        self)    [ "$dir" -ef "$self_dir" ] && after_anchor=1 ;;
+        wrapper) is_gh_wrapper "$dir/gh" && after_anchor=1 ;;
+      esac
+      continue
+    fi
     cand="$dir/gh"
     if is_real_gh "$cand"; then resolve_mise_shim "$cand"; return 0; fi
   done
@@ -139,7 +252,7 @@ get() {
     esac
   fi
   gh=$(gh_path) || { refuse "$owner" "$account" "gh was not found"; return 0; }
-  token=$(GH_PROMPT_DISABLED=1 "$gh" auth token -h github.com -u "$account" </dev/null 2>/dev/null) || token=
+  token=$(GROUNDWORK_GH_WRAPPER_SEEN=1 GH_PROMPT_DISABLED=1 "$gh" auth token -h github.com -u "$account" </dev/null 2>/dev/null) || token=
   case "$token" in ''|*[[:space:]]*) refuse "$owner" "$account" "gh has no token for it"; return 0 ;; esac
   printf 'username=%s\npassword=%s\n' "$account" "$token"
 }
@@ -147,6 +260,6 @@ get() {
 case "${1:-}" in
   get) get; exit 0 ;;
   store|erase) cat >/dev/null; exit 0 ;;
-  gh-path) gh_path ;;
+  gh-path) shift; gh_path "$@" ;;
   *) echo "usage: $0 get|store|erase|gh-path" >&2; exit 64 ;;
 esac

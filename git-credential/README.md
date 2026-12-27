@@ -94,12 +94,17 @@ cannot answer first. On macOS that is the `osxkeychain` helper Apple's and
 Homebrew's git configure system-wide; without the reset it could serve a cached
 token for the wrong account.
 
-gh is found in this order: `GROUNDWORK_GH`, the global `groundwork.ghPath`, the
-mise shim `~/.local/share/mise/shims/gh`, then `gh` on `PATH`. When the resolved
-`gh` is a mise shim (`*/mise/shims/gh`), lookup prefers the underlying installed
-binary (e.g. `.../mise/installs/gh/latest/.mise-bins/gh` or `mise which gh`,
-falling back to the shim only if no direct binary is found) so a directory's
-`mise.toml` cannot re-inject `GH_TOKEN` and override the wrapper's chosen token.
+gh is found in this order: `GROUNDWORK_GH` (absolute path only), the global
+`groundwork.ghPath` (absolute path only), the mise shim
+`~/.local/share/mise/shims/gh`, trusted system locations
+(`/opt/homebrew/bin/gh`, `/home/linuxbrew/.linuxbrew/bin/gh`,
+`/usr/local/bin/gh`, `/usr/bin/gh`), and finally absolute `PATH` entries
+appearing strictly after the wrapper's own directory (relative and empty
+`PATH` entries are ignored). When the resolved `gh` is a mise shim
+(`*/mise/shims/gh`), lookup prefers the underlying installed binary (e.g.
+`.../mise/installs/gh/latest/.mise-bins/gh` or `mise which gh`, falling back
+to the shim only if no direct binary is found) so a directory's `mise.toml`
+cannot re-inject `GH_TOKEN` and override the wrapper's chosen token.
 To pin a non-shim binary, set `GROUNDWORK_GH` or
 `git config --global groundwork.ghPath /path/to/gh`.
 
@@ -180,16 +185,29 @@ comes from.
 active unless `GH_TOKEN` is set. `gh-owner-wrapper.sh` closes that gap without
 changing `gh`'s active account:
 
-1. **Real `gh` resolution (never recurses)**: looks up `GROUNDWORK_GH`, global
-   `groundwork.ghPath`, the mise shim `~/.local/share/mise/shims/gh`, and then
-   `PATH`, skipping any Groundwork `gh` wrapper (by inode identity and by the
-   `# groundwork-gh-owner-wrapper` marker in its first two lines, including
-   symlinks and separate copies) wherever it appears. When the resolved `gh` is
-   a mise shim (`*/mise/shims/gh`), it prefers the underlying installed binary
+1. **Real `gh` resolution and re-entry circuit breaker (never recurses)**:
+   both `gh-owner-wrapper.sh` and `owner-credential-helper.sh` fail closed
+   with exit 127 and zero child spawns if `GROUNDWORK_GH_WRAPPER_SEEN=1` is
+   set on entry. Internal probes (`real_gh auth token`, `mise which gh`) run
+   with `GROUNDWORK_GH_WRAPPER_SEEN=1` so they can never re-enter the wrapper,
+   while the final `exec` of `real_gh` leaves `GROUNDWORK_GH_WRAPPER_SEEN`
+   unset (so legitimate nested `gh` calls and `git` credential lookups keep
+   working) and instead increments a bounded `GROUNDWORK_GH_WRAPPER_DEPTH`
+   counter (fail closed at depth 5). Lookup checks `GROUNDWORK_GH` (absolute
+   only), global `groundwork.ghPath` (absolute only), the mise shim
+   `~/.local/share/mise/shims/gh`, trusted system locations
+   (`/opt/homebrew/bin/gh`, `/home/linuxbrew/.linuxbrew/bin/gh`,
+   `/usr/local/bin/gh`, `/usr/bin/gh`), and then absolute `PATH` entries
+   strictly after `dirname "$self"` (or after the first Groundwork wrapper on
+   `PATH` when invoked outside `PATH`), rejecting relative and empty `PATH`
+   entries and skipping any Groundwork `gh` wrapper (by inode identity and by
+   the `# groundwork-gh-owner-wrapper` marker in its first two lines,
+   including symlinks and separate copies). When the resolved `gh` is a mise
+   shim (`*/mise/shims/gh`), it prefers the underlying installed binary
    (falling back to the shim only if no direct binary is found) so `mise.toml`
    cannot override `GH_TOKEN`. `owner-credential-helper.sh gh-path` and
-   `setup-github-https.sh` apply the same wrapper and mise-shim resolution so
-   setup always records the real `gh` binary.
+   `setup-github-https.sh` apply the same wrapper, trusted-path, and
+   mise-shim resolution so setup always records the real `gh` binary.
 2. **Environment tokens and non-`github.com` hosts win**: if `GH_TOKEN` or
    `GITHUB_TOKEN` is already set and non-empty, or if `GH_HOST` or
    `--hostname` targets a host other than `github.com` (case-insensitive), the

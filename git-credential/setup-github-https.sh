@@ -86,7 +86,11 @@ if [ -n "$wrapper_dir" ]; then
     fi
   fi
 fi
-gh=$("$here/owner-credential-helper.sh" gh-path) || die "gh not found; install it or set GROUNDWORK_GH"
+if [ -n "$wrapper_dir" ]; then
+  gh=$("$here/owner-credential-helper.sh" gh-path --after-dir "$wrapper_dir") || die "gh not found; install it or set GROUNDWORK_GH"
+else
+  gh=$("$here/owner-credential-helper.sh" gh-path) || die "gh not found; install it or set GROUNDWORK_GH"
+fi
 check_path "$gh" 1
 
 changed=0

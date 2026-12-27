@@ -96,6 +96,7 @@ dc_load_policy() {
   dc_override DC_STEP_DEADLINE_SECONDS GROUNDWORK_DISK_STEP_DEADLINE_SECONDS 1 3600
   dc_override DC_OBSERVE_DEADLINE_SECONDS GROUNDWORK_DISK_OBSERVE_DEADLINE_SECONDS 1 600
   dc_override DC_REPORT_DEADLINE_SECONDS GROUNDWORK_DISK_REPORT_DEADLINE_SECONDS 1 1800
+  dc_override DC_SCAN_JOBS GROUNDWORK_DISK_SCAN_JOBS 1 16
   dc_override DC_PROMPT_DEADLINE_SECONDS GROUNDWORK_DISK_PROMPT_DEADLINE_SECONDS 1 3600
   dc_override DC_HEARTBEAT_SECONDS GROUNDWORK_DISK_HEARTBEAT_SECONDS 1 3600
 }
@@ -620,7 +621,8 @@ dc_group_alive() {
   awk -v wanted="$1" '$1 == wanted && $2 !~ /^Z/ { found = 1 } END { exit !found }' <<<"$snapshot"
 }
 
-# TERM, a short grace, then KILL. Returns 1 when the group could not be confirmed gone.
+# TERM, a short grace, then STOP -> KILL on the whole process group. Returns 1
+# when the group could not be confirmed gone.
 dc_stop_group() {
   local group="$1" try
   # Otherwise this shell prints its own raw line about the job it is about to kill.
@@ -631,6 +633,8 @@ dc_stop_group() {
     sleep 0.1 2>/dev/null || /bin/sleep 0.1 2>/dev/null || true
   done
   if dc_group_alive "$group"; then
+    # Freeze the entire group before SIGKILL so no member can fork out of the kill wave.
+    kill -STOP -- "-$group" 2>/dev/null || true
     kill -KILL -- "-$group" 2>/dev/null || true
     for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
       dc_group_alive "$group" || break
@@ -1256,20 +1260,36 @@ dc_print_top() { # heading file
     return 0
   fi
   # Two steps: under pipefail, head closing early would fail the whole run.
-  LC_ALL=C sort -t "$(printf '\t')" -k1,1nr "$2" >"$2.sorted"
+  # Tie-break equal sizes by path so parallel worker completion order never
+  # changes the report.
+  LC_ALL=C sort -t "$(printf '\t')" -k1,1nr -k2,2 "$2" >"$2.sorted"
   head -n "$DC_TOP_FOLDERS" "$2.sorted" >"$2.top"
   while IFS=$'\t' read -r size path; do
     printf '    %10s  %s\n' "$(dc_format_kib "$size")" "$(dc_home_display "$path" | dc_clean_text)"
   done <"$2.top"
 }
 
-# Runs in its own process group under one deadline. Each folder gets its own du,
-# so a stopped scan keeps every folder that finished: du buffers its output and a
-# single du over the whole home folder would lose all of it.
-dc_scan_worker() { # NUL-separated folder list [NUL-separated cache loose files] [cache loose output]
-  local status=0
+# Pick a bounded worker count: honor an explicit GROUNDWORK_DISK_SCAN_JOBS
+# override verbatim (already clamped 1..16); otherwise clamp DC_SCAN_JOBS to
+# the host CPU count when smaller so small VMs are not overloaded.
+dc_effective_scan_jobs() {
+  local jobs="$DC_SCAN_JOBS" cpus=""
+  if [[ -z "${GROUNDWORK_DISK_SCAN_JOBS:-}" ]]; then
+    cpus="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || true)"
+    if [[ "$cpus" =~ ^[0-9]+$ && "$cpus" -ge 1 && "$cpus" -lt "$jobs" ]]; then
+      jobs="$cpus"
+    fi
+  fi
+  printf '%s\n' "$jobs"
+}
+
+# Runs in its own process group under one deadline. Each reported folder gets
+# exactly one du -xsk invocation so hard-link deduplication and -x filesystem
+# boundaries are preserved, and a stopped scan keeps every folder that finished.
+dc_scan_worker() { # NUL-separated folder list [NUL-separated cache loose files] [cache loose output] [jobs]
+  local status=0 jobs="${4:-$DC_SCAN_JOBS}"
   if [[ -s "$1" ]]; then
-    nice -n 10 xargs -0 -n 1 -P "$DC_SCAN_JOBS" du -xsk -- <"$1" || status=$?
+    nice -n 10 xargs -0 -n 1 -P "$jobs" du -xsk -- <"$1" || status=$?
   fi
   if [[ -n "${2:-}" && -s "$2" ]]; then
     nice -n 10 xargs -0 du -xsk -- <"$2" >"$3" || status=$?
@@ -1278,7 +1298,7 @@ dc_scan_worker() { # NUL-separated folder list [NUL-separated cache loose files]
 }
 
 dc_report_folders() {
-  local status=0 list raw home_rows code_rows cache_rows cache_files cache_files_raw cache_total_file cache_total
+  local status=0 list raw home_rows code_rows cache_rows cache_files cache_files_raw cache_total_file cache_total jobs
   local home_real="" code_root="$HOME/code" code_scan="" code_real="" cache_root="$HOME/.cache" cache_scan="" unfinished path_line list_failed=0
   dc_temp
   list="$dc_tempfile"
@@ -1344,9 +1364,10 @@ dc_report_folders() {
     dc_query "list cache files" find "$cache_scan" -mindepth 1 -maxdepth 1 -type f -print0 || status=$?
     if [[ "$status" -eq 0 ]]; then cat "$dc_output" >>"$cache_files"; else list_failed=1; fi
   fi
+  jobs="$(dc_effective_scan_jobs)"
   status=0
   if [[ -s "$list" || -s "$cache_files" ]]; then
-    dc_bounded "measure folders" "$DC_REPORT_DEADLINE_SECONDS" "$raw" dc_scan_worker "$list" "$cache_files" "$cache_files_raw" || status=$?
+    dc_bounded "measure folders" "$DC_REPORT_DEADLINE_SECONDS" "$raw" dc_scan_worker "$list" "$cache_files" "$cache_files_raw" "$jobs" || status=$?
   fi
   LC_ALL=C awk \
     -v home="$HOME/" \

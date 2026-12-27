@@ -1913,6 +1913,149 @@ class ReportTest(Fixture):
         ))
         self.assertIn("Some folders could not be read", self.report())
 
+    def test_folder_scan_runs_in_parallel_within_bounded_pool(self):
+        for name in ("par-a", "par-b", "par-c", "par-d", "par-e"):
+            (self.home / name).mkdir()
+        active_dir = self.state / "active"
+        active_dir.mkdir()
+        self.write_tool("du", textwrap.dedent(f"""\
+            #!/bin/bash
+            target="${{@: -1}}"
+            case "$target" in
+              */par-*)
+                mark="{active_dir}/$$"
+                : >"$mark"
+                sleep 0.35
+                shopt -s nullglob
+                marks=("{active_dir}"/*)
+                printf '%s\\n' "${{#marks[@]}}" >>"{self.state}/concurrency.log"
+                rm -f "$mark"
+                ;;
+            esac
+            printf '64\\t%s\\n' "$target"
+            """))
+        started = time.monotonic()
+        output = self.report(GROUNDWORK_DISK_SCAN_JOBS="3")
+        elapsed = time.monotonic() - started
+        counts = [int(x) for x in (self.state / "concurrency.log").read_text().split()]
+        self.assertGreaterEqual(max(counts), 2, f"expected concurrent du workers, saw {counts}")
+        self.assertLessEqual(max(counts), 3, f"exceeded bounded pool of 3, saw {counts}")
+        # 5 jobs * 0.35s serialized would be >=1.75s; with P=3 it overlaps cleanly.
+        self.assertLess(elapsed, 5.0, output)
+
+    def test_hard_linked_siblings_are_deduplicated_matching_du_xsk(self):
+        # Finding 1: hard-linked files across sibling subdirs inside one top-level
+        # folder must be deduplicated by a single `du -xsk <top_folder>`, not 5x.
+        src = self.home / "shared-links/a/blob"
+        self.fill(src, 128)
+        for sub in ("b", "c", "d", "e"):
+            dst = self.home / "shared-links" / sub / "blob"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.link(src, dst)
+        real_du = shutil.which("du", path="/bin:/usr/bin")
+        exact_kib = int(
+            subprocess.check_output([real_du, "-xsk", "--", str(self.home / "shared-links")], text=True)
+            .split("\t", 1)[0]
+        )
+        self.write_tool("du", (
+            '#!/bin/bash\n'
+            'printf "du %s\\n" "$*" >>"$FAKE_LOG"\n'
+            f'exec {real_du} "$@"\n'
+        ))
+        output = self.report()
+        du_lines = [line for line in self.commands() if line.startswith("du ")]
+        # Exactly one du -xsk on ~/shared-links (never sharded into subdirs).
+        self.assertEqual(
+            [line for line in du_lines if f"{self.home}/shared-links" in line],
+            [f"du -xsk -- {self.home}/shared-links"],
+        )
+        home_part = output.split("Biggest folders under ~:")[1].split("Biggest folders under ~/code:")[0]
+        self.assertIn(f"{exact_kib} KiB  ~/shared-links\n", home_part)
+
+    def test_code_or_cache_symlink_inside_home_not_double_counted(self):
+        # Finding 2: ~/code or ~/.cache symlinked to a folder inside $HOME must not
+        # double-enqueue children or drop the enclosing ~/work folder from ~.
+        self.fill(self.home / "work/code/app/f", 64)
+        self.fill(self.home / "work/cache/sub/f", 32)
+        (self.home / "code").symlink_to(self.home / "work/code")
+        (self.home / ".cache").symlink_to(self.home / "work/cache")
+        real_du = shutil.which("du", path="/bin:/usr/bin")
+        self.write_tool("du", (
+            '#!/bin/bash\n'
+            'printf "du %s\\n" "$*" >>"$FAKE_LOG"\n'
+            f'exec {real_du} "$@"\n'
+        ))
+        output = self.report()
+        du_lines = [line for line in self.commands() if line.startswith("du ")]
+        app_calls = [line for line in du_lines if line.endswith("/work/code/app")]
+        sub_calls = [line for line in du_lines if line.endswith("/work/cache/sub")]
+        self.assertEqual(len(app_calls), 1, du_lines)
+        self.assertEqual(len(sub_calls), 1, du_lines)
+        home_part = output.split("Biggest folders under ~:")[1].split("Biggest folders under ~/code:")[0]
+        code_part = output.split("Biggest folders under ~/code:")[1]
+        self.assertIn("~/work\n", home_part)
+        self.assertIn("/work/code/app\n", code_part)
+
+    def test_nested_subdirectories_are_never_passed_as_du_operands(self):
+        # Finding 3: nested subdirs (potential mount points at depth 2..4) are never
+        # passed as direct operands to du -xsk, preserving -x filesystem boundaries.
+        self.fill(self.home / "nested/lvl2/lvl3/mountpoint/f", 16)
+        real_du = shutil.which("du", path="/bin:/usr/bin")
+        self.write_tool("du", (
+            '#!/bin/bash\n'
+            'printf "du %s\\n" "$*" >>"$FAKE_LOG"\n'
+            f'exec {real_du} "$@"\n'
+        ))
+        self.report()
+        du_lines = [line for line in self.commands() if line.startswith("du ")]
+        nested_calls = [line for line in du_lines if f"{self.home}/nested" in line]
+        self.assertEqual(nested_calls, [f"du -xsk -- {self.home}/nested"])
+
+    def test_folder_report_ordering_is_deterministic_on_equal_sizes(self):
+        for name in ("tie-d", "tie-b", "tie-a", "tie-c"):
+            (self.home / name).mkdir()
+        # Deliberately finish tie-d first and tie-a last with identical sizes.
+        self.write_tool("du", textwrap.dedent("""\
+            #!/bin/bash
+            target="${@: -1}"
+            case "$target" in
+              */tie-a) sleep 0.25; printf '512\\t%s\\n' "$target" ;;
+              */tie-b) sleep 0.15; printf '512\\t%s\\n' "$target" ;;
+              */tie-c) sleep 0.05; printf '512\\t%s\\n' "$target" ;;
+              */tie-d) printf '512\\t%s\\n' "$target" ;;
+              *) printf '8\\t%s\\n' "$target" ;;
+            esac
+            """))
+        output = self.report(GROUNDWORK_DISK_SCAN_JOBS="4")
+        home_part = output.split("Biggest folders under ~:")[1].split("Biggest folders under ~/code:")[0]
+        ties = [line.strip().split()[-1] for line in home_part.splitlines() if "~/tie-" in line]
+        self.assertEqual(ties, ["~/tie-a", "~/tie-b", "~/tie-c", "~/tie-d"])
+
+    def test_parallel_folder_scan_timeout_reaps_entire_process_group(self):
+        (self.home / "slow-a").mkdir()
+        (self.home / "slow-b").mkdir()
+        self.write_tool("du", textwrap.dedent(f"""\
+            #!/bin/bash
+            target="${{@: -1}}"
+            case "$target" in
+              */slow-*)
+                sleep 300 &
+                child=$!
+                printf '%s\\n%s\\n' "$$" "$child" >>"{self.state}/pgid-pids.log"
+                wait "$child"
+                ;;
+              *)
+                printf '8\\t%s\\n' "$target"
+                ;;
+            esac
+            """))
+        output = self.report(GROUNDWORK_DISK_REPORT_DEADLINE_SECONDS="1", GROUNDWORK_DISK_SCAN_JOBS="4")
+        self.assertIn("stopped at its 1s limit, so these lists are incomplete", output)
+        pids = [int(p) for p in (self.state / "pgid-pids.log").read_text().split()]
+        self.assertGreaterEqual(len(pids), 2)
+        for pid in pids:
+            self.assert_process_gone(pid)
+
     def test_extra_report_paths(self):
         backup = self.home / "Library/Application Support/MobileSync/Backup"
         self.fill(backup / "one/Manifest.db", 16)
@@ -2245,6 +2388,8 @@ class DocsTest(unittest.TestCase):
         self.assertIn("168 hours", doc)
         self.assertIn("DC_CACHE_BREAKDOWN_MIB=5120", policy)
         self.assertIn("5 GiB", doc)
+        self.assertIn("DC_SCAN_JOBS=8", policy)
+        self.assertIn("8 folders at once", doc)
 
     def test_every_policy_value_has_a_reason(self):
         lines = (DIR / "policy.env").read_text().splitlines()
