@@ -1943,12 +1943,42 @@ class ReportTest(Fixture):
         # 5 jobs * 0.35s serialized would be >=1.75s; with P=3 it overlaps cleanly.
         self.assertLess(elapsed, 5.0, output)
 
-    def test_nested_home_container_fans_out_and_rolls_up_without_expanding_repos(self):
-        self.fill(self.home / "worktrees/repo/lane-a/f", 16)
-        self.fill(self.home / "worktrees/repo/lane-b/f", 24)
-        self.fill(self.home / "worktrees/loose.bin", 8)
-        self.fill(self.home / "my-repo/.git/HEAD", 4)
-        self.fill(self.home / "my-repo/node_modules/pkg/f", 16)
+    def test_hard_linked_siblings_are_deduplicated_matching_du_xsk(self):
+        # Finding 1: hard-linked files across sibling subdirs inside one top-level
+        # folder must be deduplicated by a single `du -xsk <top_folder>`, not 5x.
+        src = self.home / "shared-links/a/blob"
+        self.fill(src, 128)
+        for sub in ("b", "c", "d", "e"):
+            dst = self.home / "shared-links" / sub / "blob"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.link(src, dst)
+        real_du = shutil.which("du", path="/bin:/usr/bin")
+        exact_kib = int(
+            subprocess.check_output([real_du, "-xsk", "--", str(self.home / "shared-links")], text=True)
+            .split("\t", 1)[0]
+        )
+        self.write_tool("du", (
+            '#!/bin/bash\n'
+            'printf "du %s\\n" "$*" >>"$FAKE_LOG"\n'
+            f'exec {real_du} "$@"\n'
+        ))
+        output = self.report()
+        du_lines = [line for line in self.commands() if line.startswith("du ")]
+        # Exactly one du -xsk on ~/shared-links (never sharded into subdirs).
+        self.assertEqual(
+            [line for line in du_lines if f"{self.home}/shared-links" in line],
+            [f"du -xsk -- {self.home}/shared-links"],
+        )
+        home_part = output.split("Biggest folders under ~:")[1].split("Biggest folders under ~/code:")[0]
+        self.assertIn(f"{exact_kib} KiB  ~/shared-links\n", home_part)
+
+    def test_code_or_cache_symlink_inside_home_not_double_counted(self):
+        # Finding 2: ~/code or ~/.cache symlinked to a folder inside $HOME must not
+        # double-enqueue children or drop the enclosing ~/work folder from ~.
+        self.fill(self.home / "work/code/app/f", 64)
+        self.fill(self.home / "work/cache/sub/f", 32)
+        (self.home / "code").symlink_to(self.home / "work/code")
+        (self.home / ".cache").symlink_to(self.home / "work/cache")
         real_du = shutil.which("du", path="/bin:/usr/bin")
         self.write_tool("du", (
             '#!/bin/bash\n'
@@ -1957,18 +1987,29 @@ class ReportTest(Fixture):
         ))
         output = self.report()
         du_lines = [line for line in self.commands() if line.startswith("du ")]
-        # Container ~/worktrees fans out to its lanes instead of one monolithic du.
-        self.assertFalse(any(line.endswith(f" {self.home}/worktrees") for line in du_lines), du_lines)
-        self.assertTrue(any(f"{self.home}/worktrees/repo/lane-a" in line for line in du_lines), du_lines)
-        self.assertTrue(any(f"{self.home}/worktrees/repo/lane-b" in line for line in du_lines), du_lines)
-        self.assertTrue(any(f"{self.home}/worktrees/loose.bin" in line for line in du_lines), du_lines)
-        # Repos (.git) are measured as a unit and never expanded into node_modules.
-        self.assertTrue(any(line.endswith(f" {self.home}/my-repo") for line in du_lines), du_lines)
-        self.assertFalse(any("node_modules" in line for line in du_lines), du_lines)
+        app_calls = [line for line in du_lines if line.endswith("/work/code/app")]
+        sub_calls = [line for line in du_lines if line.endswith("/work/cache/sub")]
+        self.assertEqual(len(app_calls), 1, du_lines)
+        self.assertEqual(len(sub_calls), 1, du_lines)
         home_part = output.split("Biggest folders under ~:")[1].split("Biggest folders under ~/code:")[0]
-        self.assertIn("~/worktrees\n", home_part)
-        self.assertIn("~/my-repo\n", home_part)
-        self.assertNotIn("~/worktrees/repo", home_part)
+        code_part = output.split("Biggest folders under ~/code:")[1]
+        self.assertIn("~/work\n", home_part)
+        self.assertIn("/work/code/app\n", code_part)
+
+    def test_nested_subdirectories_are_never_passed_as_du_operands(self):
+        # Finding 3: nested subdirs (potential mount points at depth 2..4) are never
+        # passed as direct operands to du -xsk, preserving -x filesystem boundaries.
+        self.fill(self.home / "nested/lvl2/lvl3/mountpoint/f", 16)
+        real_du = shutil.which("du", path="/bin:/usr/bin")
+        self.write_tool("du", (
+            '#!/bin/bash\n'
+            'printf "du %s\\n" "$*" >>"$FAKE_LOG"\n'
+            f'exec {real_du} "$@"\n'
+        ))
+        self.report()
+        du_lines = [line for line in self.commands() if line.startswith("du ")]
+        nested_calls = [line for line in du_lines if f"{self.home}/nested" in line]
+        self.assertEqual(nested_calls, [f"du -xsk -- {self.home}/nested"])
 
     def test_folder_report_ordering_is_deterministic_on_equal_sizes(self):
         for name in ("tie-d", "tie-b", "tie-a", "tie-c"):
@@ -2347,6 +2388,8 @@ class DocsTest(unittest.TestCase):
         self.assertIn("168 hours", doc)
         self.assertIn("DC_CACHE_BREAKDOWN_MIB=5120", policy)
         self.assertIn("5 GiB", doc)
+        self.assertIn("DC_SCAN_JOBS=8", policy)
+        self.assertIn("8 folders at once", doc)
 
     def test_every_policy_value_has_a_reason(self):
         lines = (DIR / "policy.env").read_text().splitlines()

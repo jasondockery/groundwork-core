@@ -58,7 +58,7 @@ Cleanup never starts Docker. It acts only on a verified local endpoint and the d
 | `~/.cache` breakdown | at least 5 GiB | Surfaces large subfolders under `~/.cache` without auto-pruning anything there. |
 | One cleanup command | 900 seconds | A large prune can take minutes. |
 | One read-only query | 60 seconds | These answer in seconds when healthy. |
-| Folder scan | 120 seconds, 4 folders at once | Each folder is measured on its own, so a stopped scan keeps what finished and names what did not. |
+| Folder scan | 120 seconds, up to 8 folders at once | Each folder is measured on its own (clamped to CPU count), so a stopped scan keeps what finished and names what did not. |
 | One question | 300 seconds | No answer in time means no. |
 
 Every command runs in its own process group with a hard deadline and a heartbeat. At the deadline or on Ctrl-C, the whole group gets TERM, then KILL. A command run through `sudo -n` belongs to root, so the helper cannot signal it: its deadline or a Ctrl-C ends the run with status 125, and the run says it may still be running. A command that merely exits with a status such as 130 is a failed step, and the run continues; only a signal the run itself received stops it.
