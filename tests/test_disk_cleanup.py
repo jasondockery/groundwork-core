@@ -1913,6 +1913,108 @@ class ReportTest(Fixture):
         ))
         self.assertIn("Some folders could not be read", self.report())
 
+    def test_folder_scan_runs_in_parallel_within_bounded_pool(self):
+        for name in ("par-a", "par-b", "par-c", "par-d", "par-e"):
+            (self.home / name).mkdir()
+        active_dir = self.state / "active"
+        active_dir.mkdir()
+        self.write_tool("du", textwrap.dedent(f"""\
+            #!/bin/bash
+            target="${{@: -1}}"
+            case "$target" in
+              */par-*)
+                mark="{active_dir}/$$"
+                : >"$mark"
+                sleep 0.35
+                shopt -s nullglob
+                marks=("{active_dir}"/*)
+                printf '%s\\n' "${{#marks[@]}}" >>"{self.state}/concurrency.log"
+                rm -f "$mark"
+                ;;
+            esac
+            printf '64\\t%s\\n' "$target"
+            """))
+        started = time.monotonic()
+        output = self.report(GROUNDWORK_DISK_SCAN_JOBS="3")
+        elapsed = time.monotonic() - started
+        counts = [int(x) for x in (self.state / "concurrency.log").read_text().split()]
+        self.assertGreaterEqual(max(counts), 2, f"expected concurrent du workers, saw {counts}")
+        self.assertLessEqual(max(counts), 3, f"exceeded bounded pool of 3, saw {counts}")
+        # 5 jobs * 0.35s serialized would be >=1.75s; with P=3 it overlaps cleanly.
+        self.assertLess(elapsed, 5.0, output)
+
+    def test_nested_home_container_fans_out_and_rolls_up_without_expanding_repos(self):
+        self.fill(self.home / "worktrees/repo/lane-a/f", 16)
+        self.fill(self.home / "worktrees/repo/lane-b/f", 24)
+        self.fill(self.home / "worktrees/loose.bin", 8)
+        self.fill(self.home / "my-repo/.git/HEAD", 4)
+        self.fill(self.home / "my-repo/node_modules/pkg/f", 16)
+        real_du = shutil.which("du", path="/bin:/usr/bin")
+        self.write_tool("du", (
+            '#!/bin/bash\n'
+            'printf "du %s\\n" "$*" >>"$FAKE_LOG"\n'
+            f'exec {real_du} "$@"\n'
+        ))
+        output = self.report()
+        du_lines = [line for line in self.commands() if line.startswith("du ")]
+        # Container ~/worktrees fans out to its lanes instead of one monolithic du.
+        self.assertFalse(any(line.endswith(f" {self.home}/worktrees") for line in du_lines), du_lines)
+        self.assertTrue(any(f"{self.home}/worktrees/repo/lane-a" in line for line in du_lines), du_lines)
+        self.assertTrue(any(f"{self.home}/worktrees/repo/lane-b" in line for line in du_lines), du_lines)
+        self.assertTrue(any(f"{self.home}/worktrees/loose.bin" in line for line in du_lines), du_lines)
+        # Repos (.git) are measured as a unit and never expanded into node_modules.
+        self.assertTrue(any(line.endswith(f" {self.home}/my-repo") for line in du_lines), du_lines)
+        self.assertFalse(any("node_modules" in line for line in du_lines), du_lines)
+        home_part = output.split("Biggest folders under ~:")[1].split("Biggest folders under ~/code:")[0]
+        self.assertIn("~/worktrees\n", home_part)
+        self.assertIn("~/my-repo\n", home_part)
+        self.assertNotIn("~/worktrees/repo", home_part)
+
+    def test_folder_report_ordering_is_deterministic_on_equal_sizes(self):
+        for name in ("tie-d", "tie-b", "tie-a", "tie-c"):
+            (self.home / name).mkdir()
+        # Deliberately finish tie-d first and tie-a last with identical sizes.
+        self.write_tool("du", textwrap.dedent("""\
+            #!/bin/bash
+            target="${@: -1}"
+            case "$target" in
+              */tie-a) sleep 0.25; printf '512\\t%s\\n' "$target" ;;
+              */tie-b) sleep 0.15; printf '512\\t%s\\n' "$target" ;;
+              */tie-c) sleep 0.05; printf '512\\t%s\\n' "$target" ;;
+              */tie-d) printf '512\\t%s\\n' "$target" ;;
+              *) printf '8\\t%s\\n' "$target" ;;
+            esac
+            """))
+        output = self.report(GROUNDWORK_DISK_SCAN_JOBS="4")
+        home_part = output.split("Biggest folders under ~:")[1].split("Biggest folders under ~/code:")[0]
+        ties = [line.strip().split()[-1] for line in home_part.splitlines() if "~/tie-" in line]
+        self.assertEqual(ties, ["~/tie-a", "~/tie-b", "~/tie-c", "~/tie-d"])
+
+    def test_parallel_folder_scan_timeout_reaps_entire_process_group(self):
+        (self.home / "slow-a").mkdir()
+        (self.home / "slow-b").mkdir()
+        self.write_tool("du", textwrap.dedent(f"""\
+            #!/bin/bash
+            target="${{@: -1}}"
+            case "$target" in
+              */slow-*)
+                sleep 300 &
+                child=$!
+                printf '%s\\n%s\\n' "$$" "$child" >>"{self.state}/pgid-pids.log"
+                wait "$child"
+                ;;
+              *)
+                printf '8\\t%s\\n' "$target"
+                ;;
+            esac
+            """))
+        output = self.report(GROUNDWORK_DISK_REPORT_DEADLINE_SECONDS="1", GROUNDWORK_DISK_SCAN_JOBS="4")
+        self.assertIn("stopped at its 1s limit, so these lists are incomplete", output)
+        pids = [int(p) for p in (self.state / "pgid-pids.log").read_text().split()]
+        self.assertGreaterEqual(len(pids), 2)
+        for pid in pids:
+            self.assert_process_gone(pid)
+
     def test_extra_report_paths(self):
         backup = self.home / "Library/Application Support/MobileSync/Backup"
         self.fill(backup / "one/Manifest.db", 16)

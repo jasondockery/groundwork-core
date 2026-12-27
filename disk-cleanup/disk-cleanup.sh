@@ -96,6 +96,7 @@ dc_load_policy() {
   dc_override DC_STEP_DEADLINE_SECONDS GROUNDWORK_DISK_STEP_DEADLINE_SECONDS 1 3600
   dc_override DC_OBSERVE_DEADLINE_SECONDS GROUNDWORK_DISK_OBSERVE_DEADLINE_SECONDS 1 600
   dc_override DC_REPORT_DEADLINE_SECONDS GROUNDWORK_DISK_REPORT_DEADLINE_SECONDS 1 1800
+  dc_override DC_SCAN_JOBS GROUNDWORK_DISK_SCAN_JOBS 1 16
   dc_override DC_PROMPT_DEADLINE_SECONDS GROUNDWORK_DISK_PROMPT_DEADLINE_SECONDS 1 3600
   dc_override DC_HEARTBEAT_SECONDS GROUNDWORK_DISK_HEARTBEAT_SECONDS 1 3600
 }
@@ -1259,20 +1260,111 @@ dc_print_top() { # heading file
     return 0
   fi
   # Two steps: under pipefail, head closing early would fail the whole run.
-  LC_ALL=C sort -t "$(printf '\t')" -k1,1nr "$2" >"$2.sorted"
+  # Tie-break equal sizes by path so parallel worker completion order never
+  # changes the report.
+  LC_ALL=C sort -t "$(printf '\t')" -k1,1nr -k2,2 "$2" >"$2.sorted"
   head -n "$DC_TOP_FOLDERS" "$2.sorted" >"$2.top"
   while IFS=$'\t' read -r size path; do
     printf '    %10s  %s\n' "$(dc_format_kib "$size")" "$(dc_home_display "$path" | dc_clean_text)"
   done <"$2.top"
 }
 
+# Pick a bounded worker count: honor an explicit GROUNDWORK_DISK_SCAN_JOBS
+# override verbatim (already clamped 1..16); otherwise clamp DC_SCAN_JOBS to
+# the host CPU count when smaller so small VMs are not overloaded.
+dc_effective_scan_jobs() {
+  local jobs="$DC_SCAN_JOBS" cpus=""
+  if [[ -z "${GROUNDWORK_DISK_SCAN_JOBS:-}" ]]; then
+    cpus="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || true)"
+    if [[ "$cpus" =~ ^[0-9]+$ && "$cpus" -ge 1 && "$cpus" -lt "$jobs" ]]; then
+      jobs="$cpus"
+    fi
+  fi
+  printf '%s\n' "$jobs"
+}
+
+# Expand one top-level directory up to max_depth (capped per root at max_items)
+# so huge container trees like ~/.t3/worktrees or ~/Library/pnpm fan out across
+# the bounded worker pool without one tree starving another. Stops descending at
+# repos (.git), JS packages (package.json), bundles (*.app), unreadable dirs, or
+# flat dirs. Pure bash globbing (zero forks per directory; single FD per output).
+dc_expand_one_root() { # root max_depth max_items (writes dirs to fd 4, loose files to fd 5)
+  local root="$1" max_depth="$2" max_items="$3"
+  local total=1 depth=1 cur_file next_file dir entry base has_subdir
+  dc_temp
+  cur_file="$dc_tempfile"
+  printf '%s\0' "$root" >"$cur_file"
+
+  while [[ -s "$cur_file" ]]; do
+    dc_temp
+    next_file="$dc_tempfile"
+    : >"$next_file"
+    while IFS= read -r -d '' dir; do
+      [[ -n "$dir" ]] || continue
+      base="${dir##*/}"
+      if [[ "$depth" -ge "$max_depth" || "$total" -ge "$max_items" || ! -r "$dir" || ! -x "$dir" || -L "$dir" ]]; then
+        printf '%s\0' "$dir" >&4
+        continue
+      fi
+      case "$base" in
+        .git|.hg|.svn|node_modules|*.app|*.framework|*.bundle|*.xcodeproj|*.xcworkspace)
+          printf '%s\0' "$dir" >&4
+          continue
+          ;;
+      esac
+      if [[ -e "$dir/.git" || -e "$dir/package.json" ]]; then
+        printf '%s\0' "$dir" >&4
+        continue
+      fi
+      has_subdir=0
+      for entry in "$dir"/*; do
+        if [[ -d "$entry" && ! -L "$entry" ]]; then
+          has_subdir=1
+          break
+        fi
+      done
+      if [[ "$has_subdir" -eq 0 ]]; then
+        printf '%s\0' "$dir" >&4
+        continue
+      fi
+      total=$((total - 1))
+      for entry in "$dir"/*; do
+        if [[ -d "$entry" && ! -L "$entry" ]]; then
+          printf '%s\0' "$entry" >&6
+          total=$((total + 1))
+        else
+          printf '%s\0' "$entry" >&5
+        fi
+      done
+    done <"$cur_file" 6>"$next_file"
+    cur_file="$next_file"
+    depth=$((depth + 1))
+  done
+}
+
+dc_expand_dir_list() { # input-nul-dirs max_depth max_items_per_root out_dirs out_loose
+  local in_file="$1" max_depth="$2" max_items="$3" out_dirs="$4" out_loose="$5" dir
+  local had_nullglob=0 had_dotglob=0
+  shopt -q nullglob && had_nullglob=1
+  shopt -q dotglob && had_dotglob=1
+  shopt -s nullglob dotglob
+  {
+    while IFS= read -r -d '' dir; do
+      [[ -n "$dir" ]] || continue
+      dc_expand_one_root "$dir" "$max_depth" "$max_items"
+    done <"$in_file"
+  } 4>>"$out_dirs" 5>>"$out_loose"
+  [[ "$had_nullglob" -eq 1 ]] || shopt -u nullglob
+  [[ "$had_dotglob" -eq 1 ]] || shopt -u dotglob
+}
+
 # Runs in its own process group under one deadline. Each folder gets its own du,
 # so a stopped scan keeps every folder that finished: du buffers its output and a
 # single du over the whole home folder would lose all of it.
-dc_scan_worker() { # NUL-separated folder list [NUL-separated cache loose files] [cache loose output]
-  local status=0
+dc_scan_worker() { # NUL-separated folder list [NUL-separated loose files] [loose output] [jobs]
+  local status=0 jobs="${4:-$DC_SCAN_JOBS}"
   if [[ -s "$1" ]]; then
-    nice -n 10 xargs -0 -n 1 -P "$DC_SCAN_JOBS" du -xsk -- <"$1" || status=$?
+    nice -n 10 xargs -0 -n 1 -P "$jobs" du -xsk -- <"$1" || status=$?
   fi
   if [[ -n "${2:-}" && -s "$2" ]]; then
     nice -n 10 xargs -0 du -xsk -- <"$2" >"$3" || status=$?
@@ -1281,7 +1373,8 @@ dc_scan_worker() { # NUL-separated folder list [NUL-separated cache loose files]
 }
 
 dc_report_folders() {
-  local status=0 list raw home_rows code_rows cache_rows cache_files cache_files_raw cache_total_file cache_total
+  local status=0 list raw home_rows code_rows cache_rows loose_files loose_files_raw cache_total_file cache_total
+  local home_dirs jobs
   local home_real="" code_root="$HOME/code" code_scan="" code_real="" cache_root="$HOME/.cache" cache_scan="" unfinished path_line list_failed=0
   dc_temp
   list="$dc_tempfile"
@@ -1292,14 +1385,16 @@ dc_report_folders() {
   home_rows="$raw.home"
   code_rows="$raw.code"
   cache_rows="$raw.cache"
-  cache_files="$raw.cache-files"
-  cache_files_raw="$raw.cache-files-raw"
+  loose_files="$raw.loose-files"
+  loose_files_raw="$raw.loose-files-raw"
+  home_dirs="$raw.home-dirs"
   cache_total_file="$raw.cache-total"
   : >"$home_rows"
   : >"$code_rows"
   : >"$cache_rows"
-  : >"$cache_files"
-  : >"$cache_files_raw"
+  : >"$loose_files"
+  : >"$loose_files_raw"
+  : >"$home_dirs"
   : >"$cache_total_file"
   home_real="$(cd -P -- "$HOME" 2>/dev/null && pwd -P)" || home_real="$HOME"
   # A real ~/code or ~/.cache is measured by its direct children, so it is not
@@ -1331,13 +1426,17 @@ dc_report_folders() {
   if [[ -n "$cache_scan" && ("$cache_scan" == "$HOME" || "$cache_scan" == "$home_real" || "$cache_scan" == "$code_scan" || (-n "$code_real" && "$cache_scan" == "$code_real")) ]]; then
     cache_scan=""
   fi
-  status=0
-  dc_query "list folders" find "$HOME" -mindepth 1 -maxdepth 1 -type d ! -path "$code_root" ! -path "$cache_root" -print0 || status=$?
-  if [[ "$status" -eq 0 ]]; then cat "$dc_output" >>"$list"; else list_failed=1; fi
+  # Enqueue ~/code and ~/.cache before expanded ~ subdirs so large repos start
+  # immediately in parallel with heavy trees under ~ instead of trailing at the end.
   if [[ -n "$code_scan" ]]; then
+    local code_dirs="$raw.code-dirs"
+    : >"$code_dirs"
     status=0
     dc_query "list code folders" find "$code_scan" -mindepth 1 -maxdepth 1 -type d -print0 || status=$?
-    if [[ "$status" -eq 0 ]]; then cat "$dc_output" >>"$list"; else list_failed=1; fi
+    if [[ "$status" -eq 0 ]]; then cat "$dc_output" >>"$code_dirs"; else list_failed=1; fi
+    if [[ -s "$code_dirs" ]]; then
+      dc_expand_dir_list "$code_dirs" 3 150 "$list" "$loose_files"
+    fi
   fi
   if [[ -n "$cache_scan" ]]; then
     status=0
@@ -1345,11 +1444,18 @@ dc_report_folders() {
     if [[ "$status" -eq 0 ]]; then cat "$dc_output" >>"$list"; else list_failed=1; fi
     status=0
     dc_query "list cache files" find "$cache_scan" -mindepth 1 -maxdepth 1 -type f -print0 || status=$?
-    if [[ "$status" -eq 0 ]]; then cat "$dc_output" >>"$cache_files"; else list_failed=1; fi
+    if [[ "$status" -eq 0 ]]; then cat "$dc_output" >>"$loose_files"; else list_failed=1; fi
   fi
   status=0
-  if [[ -s "$list" || -s "$cache_files" ]]; then
-    dc_bounded "measure folders" "$DC_REPORT_DEADLINE_SECONDS" "$raw" dc_scan_worker "$list" "$cache_files" "$cache_files_raw" || status=$?
+  dc_query "list folders" find "$HOME" -mindepth 1 -maxdepth 1 -type d ! -path "$code_root" ! -path "$cache_root" -print0 || status=$?
+  if [[ "$status" -eq 0 ]]; then cat "$dc_output" >>"$home_dirs"; else list_failed=1; fi
+  if [[ -s "$home_dirs" ]]; then
+    dc_expand_dir_list "$home_dirs" 4 300 "$list" "$loose_files"
+  fi
+  jobs="$(dc_effective_scan_jobs)"
+  status=0
+  if [[ -s "$list" || -s "$loose_files" ]]; then
+    dc_bounded "measure folders" "$DC_REPORT_DEADLINE_SECONDS" "$raw" dc_scan_worker "$list" "$loose_files" "$loose_files_raw" "$jobs" || status=$?
   fi
   LC_ALL=C awk \
     -v home="$HOME/" \
@@ -1358,40 +1464,75 @@ dc_report_folders() {
     -v home_rows="$home_rows" \
     -v code_rows="$code_rows" \
     -v cache_rows="$cache_rows" \
-    -v cache_files_raw="$cache_files_raw" \
+    -v loose_files_raw="$loose_files_raw" \
     -v cache_total_file="$cache_total_file" '
     function direct_child(path, parent, rest) {
       if (index(path, parent) != 1) return 0
       rest = substr(path, length(parent) + 1)
       return rest != "" && index(rest, "/") == 0
     }
+    function top_under(path, parent, rest, slash) {
+      if (parent == "/" || index(path, parent) != 1) return ""
+      rest = substr(path, length(parent) + 1)
+      if (rest == "") return ""
+      slash = index(rest, "/")
+      if (slash == 0) return parent rest
+      return parent substr(rest, 1, slash - 1)
+    }
     {
       if (index($0, "\t") == 0) next
       size = substr($0, 1, index($0, "\t") - 1)
       if (size !~ /^[0-9]+$/) next
       path = substr($0, index($0, "\t") + 1)
-      if (code != "/" && direct_child(path, code)) {
-        print size "\t" path > code_rows
+      ctop = top_under(path, code)
+      if (ctop != "") {
+        code_totals[ctop] += size
+        code_seen_map[ctop] = 1
         code_total += size
         code_seen = 1
       } else if (cache != "/" && direct_child(path, cache)) {
         print size "\t" path > cache_rows
         cache_total += size
         cache_seen = 1
-      } else if (direct_child(path, home)) {
-        print size "\t" path > home_rows
+      } else {
+        top = top_under(path, home)
+        if (top != "" && top "/" != code && top "/" != cache) {
+          home_totals[top] += size
+          home_seen[top] = 1
+        }
       }
     }
     END {
-      if (cache != "/" && cache_files_raw != "") {
-        while ((getline line < cache_files_raw) > 0) {
+      if (loose_files_raw != "") {
+        while ((getline line < loose_files_raw) > 0) {
           if (index(line, "\t") == 0) continue
           size = substr(line, 1, index(line, "\t") - 1)
           if (size !~ /^[0-9]+$/) continue
-          cache_total += size
-          cache_seen = 1
+          path = substr(line, index(line, "\t") + 1)
+          ctop = top_under(path, code)
+          if (ctop != "") {
+            code_totals[ctop] += size
+            code_seen_map[ctop] = 1
+            code_total += size
+            code_seen = 1
+          } else if (cache != "/" && direct_child(path, cache)) {
+            cache_total += size
+            cache_seen = 1
+          } else {
+            top = top_under(path, home)
+            if (top != "" && top "/" != code && top "/" != cache) {
+              home_totals[top] += size
+              home_seen[top] = 1
+            }
+          }
         }
-        close(cache_files_raw)
+        close(loose_files_raw)
+      }
+      for (ctop in code_seen_map) {
+        print code_totals[ctop] "\t" ctop > code_rows
+      }
+      for (top in home_seen) {
+        print home_totals[top] "\t" top > home_rows
       }
       if (code_seen && code == home "code/") print code_total "\t" home "code" > home_rows
       if (cache_seen && cache == home ".cache/") print cache_total "\t" home ".cache" > home_rows
