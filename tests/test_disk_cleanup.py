@@ -1128,6 +1128,29 @@ case "$1 ${2:-}" in "config get") echo "$HOME/.npm" ;; esac
         self.assertNotIn("\033", result.stdout)
         self.assertIn("bad[2Joutput", result.stdout)
 
+    def test_docker_build_cache_zero_freed_reports_recent_cache_kept(self):
+        self.write_tool("docker", FAKE_DOCKER.replace(
+            '"builder prune") printf \'ID\\tRECLAIMABLE\\tSIZE\\nabc\\ttrue\\t1GB\\nTotal:\\t1.2GB\\n\' ;;',
+            '"builder prune") printf \'Total:\\t0B\\n\' ;;',
+        ))
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Docker build cache: nothing over 168h to clear (0B freed; 7GB recent cache kept).", result.stdout)
+        self.assertNotIn("cleared. Total: 0B", result.stdout)
+
+    def test_docker_build_cache_zero_freed_when_remaining_size_unreadable(self):
+        self.write_tool("docker", FAKE_DOCKER.replace(
+            '"builder prune") printf \'ID\\tRECLAIMABLE\\tSIZE\\nabc\\ttrue\\t1GB\\nTotal:\\t1.2GB\\n\' ;;',
+            '"builder prune") printf \'Total:\\t0B\\n\'; : >"$state/df-fail" ;;',
+        ).replace(
+            '"system df") cat "$state/df" ;;',
+            '"system df") [[ ! -f "$state/df-fail" ]] || exit 1; cat "$state/df" ;;',
+        ))
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Docker build cache: nothing over 168h to clear (0B freed).", result.stdout)
+        self.assertNotIn("cleared. Total: 0B", result.stdout)
+
 
 class DockerGuardTest(Fixture):
     def assert_docker_untouched(self, result, reason):
@@ -1544,6 +1567,22 @@ exec {real} "$@"
         result = self.run_steps()
         self.assertIn("Trash: nothing to clear (the Trash is empty).", result.stdout)
 
+    def test_zero_kib_trash_is_not_asked_about(self):
+        (self.home / ".Trash/old-report.pdf").unlink()
+        (self.home / ".Trash/empty-file").write_bytes(b"")
+        real_du = shutil.which("du", path="/bin:/usr/bin")
+        self.write_tool("du", (
+            '#!/bin/bash\n'
+            'if [[ "$*" == *"/.Trash" ]]; then printf "0\\t%s/.Trash\\n" "$HOME"; exit 0; fi\n'
+            f'exec {real_du} "$@"\n'
+        ))
+        # Only the Docker images question is asked; Trash must not prompt.
+        code, output = self.run_pty(answers=[b"n\n"])
+        self.assertEqual(code, 0, output)
+        self.assertIn("Trash: nothing to clear (1 item(s), 0 KiB to free).", output)
+        self.assertNotIn("Empty the Trash", output)
+        self.assertTrue((self.home / ".Trash/empty-file").exists())
+
 
 class ReportTest(Fixture):
     def fake_df(self, total, avail, device="/dev/disk1"):
@@ -1681,6 +1720,128 @@ class ReportTest(Fixture):
         output = self.report()
         code_part = output.split("Biggest folders under ~/code:")[1]
         self.assertIn(f"{real_code}/app", code_part)
+
+    def test_cache_children_are_measured_in_parallel_and_rolled_up_into_home(self):
+        self.fill(self.home / ".cache/alpha/f", 16)
+        self.fill(self.home / ".cache/.dotdir/f", 32)
+        self.fill(self.home / ".cache/loose.bin", 24)
+        real_du = shutil.which("du", path="/bin:/usr/bin")
+        self.write_tool("du", (
+            '#!/bin/bash\n'
+            'printf "du %s\\n" "$*" >>"$FAKE_LOG"\n'
+            f'exec {real_du} "$@"\n'
+        ))
+        output = self.report()
+        du_lines = [line for line in self.commands() if line.startswith("du ")]
+        # ~/.cache itself is not walked as one monolithic du job; its children are.
+        self.assertFalse(any(line.endswith(f" {self.home}/.cache") for line in du_lines), du_lines)
+        self.assertTrue(any(f"{self.home}/.cache/alpha" in line for line in du_lines), du_lines)
+        self.assertTrue(any(f"{self.home}/.cache/.dotdir" in line for line in du_lines), du_lines)
+        self.assertTrue(any(f"{self.home}/.cache/loose.bin" in line for line in du_lines), du_lines)
+        home_part = output.split("Biggest folders under ~:")[1].split("Biggest folders under ~/code:")[0]
+        self.assertIn("~/.cache\n", home_part)
+        self.assertNotIn("~/.cache/alpha", home_part)
+        self.assertNotIn("Biggest folders under ~/.cache:", output)
+
+    def test_cache_breakdown_threshold_below_and_at_five_gib(self):
+        for index in range(11):
+            (self.home / f".cache/sub-{index:02d}").mkdir(parents=True)
+        (self.home / ".cache/.dot-big").mkdir(parents=True)
+        (self.home / ".cache/loose.bin").write_bytes(b"x")
+        # Below 5 GiB (5242879 KiB total): no ~/.cache breakdown section.
+        self.write_tool("du", textwrap.dedent(f"""\
+            #!/bin/bash
+            for arg in "$@"; do
+              case "$arg" in
+                -*) continue ;;
+                {self.home}/.cache/.dot-big) printf '5000000\\t%s\\n' "$arg" ;;
+                {self.home}/.cache/loose.bin) printf '242868\\t%s\\n' "$arg" ;;
+                {self.home}/.cache/sub-*) printf '1\\t%s\\n' "$arg" ;;
+                *) printf '8\\t%s\\n' "$arg" ;;
+              esac
+            done
+            """))
+        output = self.report()
+        home_part = output.split("Biggest folders under ~:")[1].split("Biggest folders under ~/code:")[0]
+        self.assertIn("~/.cache\n", home_part)
+        self.assertNotIn("Biggest folders under ~/.cache:", output)
+
+        # At 5 GiB (5242880 KiB total): breakdown section is printed, top 10, dot-dir included, loose file excluded.
+        self.write_tool("du", textwrap.dedent(f"""\
+            #!/bin/bash
+            for arg in "$@"; do
+              case "$arg" in
+                -*) continue ;;
+                {self.home}/.cache/.dot-big) printf '5000000\\t%s\\n' "$arg" ;;
+                {self.home}/.cache/loose.bin) printf '242805\\t%s\\n' "$arg" ;;
+                {self.home}/.cache/sub-00) printf '1\\t%s\\n' "$arg" ;;
+                {self.home}/.cache/sub-01) printf '2\\t%s\\n' "$arg" ;;
+                {self.home}/.cache/sub-*) printf '8\\t%s\\n' "$arg" ;;
+                *) printf '8\\t%s\\n' "$arg" ;;
+              esac
+            done
+            """))
+        output = self.report()
+        home_part = output.split("Biggest folders under ~:")[1].split("Biggest folders under ~/code:")[0]
+        self.assertIn("5.0 GiB  ~/.cache\n", home_part)
+        self.assertIn("Biggest folders under ~/.cache:", output)
+        cache_part = output.split("Biggest folders under ~/.cache:")[1]
+        cache_lines = [line for line in cache_part.splitlines() if "~/.cache/" in line]
+        self.assertEqual(len(cache_lines), 10)
+        self.assertIn("~/.cache/.dot-big", cache_lines[0])
+        self.assertNotIn("~/.cache/sub-00", cache_part)
+        self.assertNotIn("~/.cache/sub-01", cache_part)
+        self.assertNotIn("loose.bin", cache_part)
+
+    def test_missing_cache_folder_reports_cleanly(self):
+        self.assertFalse((self.home / ".cache").exists())
+        output = self.report()
+        self.assertNotIn("~/.cache", output)
+        self.assertNotIn("Biggest folders under ~/.cache:", output)
+
+    def test_symlinked_cache_folder_is_measured_where_it_lives(self):
+        real_cache = self.root / "ext-disk/cache"
+        (real_cache / "big").mkdir(parents=True)
+        (real_cache / ".dot").mkdir(parents=True)
+        (self.home / ".cache").symlink_to(real_cache)
+        self.write_tool("du", textwrap.dedent(f"""\
+            #!/bin/bash
+            for arg in "$@"; do
+              case "$arg" in
+                -*) continue ;;
+                {real_cache}/big) printf '3000000\\t%s\\n' "$arg" ;;
+                {real_cache}/.dot) printf '2500000\\t%s\\n' "$arg" ;;
+                *) printf '8\\t%s\\n' "$arg" ;;
+              esac
+            done
+            """))
+        output = self.report()
+        home_part = output.split("Biggest folders under ~:")[1].split("Biggest folders under ~/code:")[0]
+        self.assertNotIn("~/.cache", home_part)
+        self.assertIn("Biggest folders under ~/.cache:", output)
+        cache_part = output.split("Biggest folders under ~/.cache:")[1]
+        self.assertIn(f"{real_cache}/big", cache_part)
+        self.assertIn(f"{real_cache}/.dot", cache_part)
+
+    def test_cache_scan_deadline_keeps_finished_children_and_names_unfinished(self):
+        real = shutil.which("du", path="/bin:/usr/bin")
+        self.fill(self.home / ".cache/fast/f", 16)
+        (self.home / ".cache/huge-cache").mkdir(parents=True)
+        self.write_tool("du", (
+            '#!/bin/bash\nfor a in "$@"; do case "$a" in\n'
+            '  *huge-cache*) echo $$ >>"$FAKE_STATE/du.pid"; exec sleep 300 ;;\n'
+            f'esac; done\nexec {real} "$@"\n'
+        ))
+        started = time.monotonic()
+        output = self.report(GROUNDWORK_DISK_REPORT_DEADLINE_SECONDS="1")
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertIn("stopped at its 1s limit, so these lists are incomplete", output)
+        home_part = output.split("Biggest folders under ~:")[1].split("Biggest folders under ~/code:")[0]
+        self.assertIn("~/.cache\n", home_part)
+        unfinished = output.split("Did not finish in time")[1]
+        self.assertIn("~/.cache/huge-cache\n", unfinished)
+        for pid in (self.state / "du.pid").read_text().split():
+            self.assert_process_gone(int(pid))
 
     def test_a_home_with_no_folders_measures_nothing(self):
         shutil.rmtree(self.home / ".npm")
@@ -2036,6 +2197,8 @@ class DocsTest(unittest.TestCase):
         self.assertIn("3 GiB", doc)
         self.assertIn("DC_DOCKER_BUILD_CACHE_AGE=168h", policy)
         self.assertIn("168 hours", doc)
+        self.assertIn("DC_CACHE_BREAKDOWN_MIB=5120", policy)
+        self.assertIn("5 GiB", doc)
 
     def test_every_policy_value_has_a_reason(self):
         lines = (DIR / "policy.env").read_text().splitlines()
