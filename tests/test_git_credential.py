@@ -124,7 +124,7 @@ class GitCredentialTest(unittest.TestCase):
             "GIT_CONFIG_PARAMETERS": f"'http.proxy={DEAD}' 'https.proxy={DEAD}'",
             "HTTPS_PROXY": DEAD, "HTTP_PROXY": DEAD, "ALL_PROXY": DEAD, "NO_PROXY": "",
             "GIT_TERMINAL_PROMPT": "0",
-            "GROUNDWORK_GH_TRUSTED_PATHS": "",
+            "GROUNDWORK_GH_TRUSTED_PATHS": str(self.gh),
             "FAKE_GH_STATE": str(t), "FAKE_GH_ACCOUNTS": "personal work-account",
         }
 
@@ -1023,34 +1023,63 @@ class GitCredentialTest(unittest.TestCase):
 
         # 1. Fail-closed re-entry circuit breaker: GROUNDWORK_GH_WRAPPER_SEEN=1
         # exits 127 with ZERO child spawns for both gh-owner-wrapper.sh and
-        # owner-credential-helper.sh (gh-path and get).
+        # owner-credential-helper.sh (gh-path stdout empty; get emits quit=1).
         spy_bin = self.t / "spy-bin"
         spy_bin.mkdir()
+        (spy_bin / "bash").symlink_to(shutil.which("bash"))
         spy_log = self.t / "spy-spawns.log"
         for tool in ("git", "dd", "tr", "gh", "mise", "ssh", "dirname"):
             p = spy_bin / tool
             p.write_text(f'#!/bin/sh\necho "{tool}" >> "{spy_log}"\nexit 99\n')
             p.chmod(0o755)
         breaker_env = dict(self.env, PATH=str(spy_bin), GROUNDWORK_GH_WRAPPER_SEEN="1")
-        for cmd, stdin_val in (
-            ([installed_wrapper, "pr", "list"], None),
-            ([HELPER, "gh-path"], None),
-            ([HELPER, "get"], "protocol=https\nhost=github.com\npath=SWORPS/sworps-mono.git\n\n"),
+        for cmd, stdin_val, expected_out in (
+            ([installed_wrapper, "pr", "list"], None, ""),
+            ([HELPER, "gh-path"], None, ""),
+            ([HELPER, "get"], "protocol=https\nhost=github.com\npath=SWORPS/sworps-mono.git\n\n", "quit=1\n"),
         ):
             res = self.run_(*cmd, cwd=sworps_repo, env=breaker_env, input=stdin_val)
             self.assertEqual(res.returncode, 127, (cmd, res.stdout, res.stderr))
+            self.assertEqual(res.stdout, expected_out, (cmd, res.stdout))
             self.assertFalse(spy_log.exists(), f"breaker spawned child for {cmd}: {spy_log}")
 
         # Depth limit and malformed depth also fail closed with 127 and zero child spawns.
+        # Wrapper allows 0..4 (execing real gh at 1..5); helper allows 0..5 so a git
+        # HTTPS lookup inside the 5th nested gh still works, and rejects 6+ / malformed.
         for bad_depth in ("5", "99", "abc", "08"):
             depth_env = dict(self.env, PATH=str(spy_bin), GROUNDWORK_GH_WRAPPER_DEPTH=bad_depth)
-            for cmd in ([installed_wrapper, "pr", "list"], [HELPER, "gh-path"]):
-                res = self.run_(*cmd, cwd=sworps_repo, env=depth_env)
-                self.assertEqual(res.returncode, 127, (cmd, bad_depth, res.stderr))
-                self.assertFalse(spy_log.exists(), f"depth guard spawned child for {cmd}/{bad_depth}")
+            res = self.run_(installed_wrapper, "pr", "list", cwd=sworps_repo, env=depth_env)
+            self.assertEqual(res.returncode, 127, ("wrapper", bad_depth, res.stderr))
+            self.assertFalse(spy_log.exists(), f"depth guard spawned child for wrapper/{bad_depth}")
+        for bad_depth in ("6", "99", "abc", "08"):
+            depth_env = dict(self.env, PATH=str(spy_bin), GROUNDWORK_GH_WRAPPER_DEPTH=bad_depth)
+            res_p = self.run_(HELPER, "gh-path", cwd=sworps_repo, env=depth_env)
+            self.assertEqual((res_p.returncode, res_p.stdout), (127, ""), ("gh-path", bad_depth))
+            res_g = self.run_(HELPER, "get", cwd=sworps_repo, env=depth_env,
+                              input="protocol=https\nhost=github.com\npath=SWORPS/sworps-mono.git\n\n")
+            self.assertEqual((res_g.returncode, res_g.stdout), (127, "quit=1\n"), ("get", bad_depth))
+            self.assertFalse(spy_log.exists(), f"depth guard spawned child for helper/{bad_depth}")
+
+        # Real `git credential fill` stops (rc 128, "told us to quit", no token leaked)
+        # under SEEN=1 and depth overflow (6 / malformed), and succeeds at depth 5.
+        for label, extra in (
+            ("seen=1", {"GROUNDWORK_GH_WRAPPER_SEEN": "1"}),
+            ("depth=6", {"GROUNDWORK_GH_WRAPPER_DEPTH": "6"}),
+            ("depth=abc", {"GROUNDWORK_GH_WRAPPER_DEPTH": "abc"}),
+        ):
+            r_fill = self.git("credential", "fill", env=dict(self.env, **extra),
+                              input="protocol=https\nhost=github.com\npath=SWORPS/sworps-mono.git\n\n")
+            self.assertEqual(r_fill.returncode, 128, (label, r_fill.stdout, r_fill.stderr))
+            self.assertIn("told us to quit", r_fill.stderr, label)
+            self.assertNotIn("tok-", r_fill.stdout + r_fill.stderr, label)
+        r_fill_d5 = self.git("credential", "fill", env=dict(self.env, GROUNDWORK_GH_WRAPPER_DEPTH="5"),
+                             input="protocol=https\nhost=github.com\npath=SWORPS/sworps-mono.git\n\n")
+        self.assertEqual(r_fill_d5.returncode, 0, r_fill_d5.stderr)
+        self.assertIn("password=tok-jdocker8\n", r_fill_d5.stdout)
 
         # 2. Reject relative and empty PATH entries (., ::, relative/bin) and
         # relative GROUNDWORK_GH / groundwork.ghPath so ./gh is never executed.
+        no_trusted_env = dict(self.env, GROUNDWORK_GH_TRUSTED_PATHS="")
         rel_cwd = self.t / "rel-cwd"
         rel_cwd.mkdir()
         rel_hit = self.t / "rel-gh-hit.log"
@@ -1060,14 +1089,14 @@ class GitCredentialTest(unittest.TestCase):
             rel_path.chmod(0o755)
 
         # No valid absolute gh on PATH: only relative and empty entries.
-        # Keep system utilities (git/dd/tr) via a clean dir containing symlinks or /usr/bin:/bin.
+        # Keep system utilities (git/dd/tr) via a clean dir containing symlinks.
         sys_no_gh = self.t / "sys-no-gh"
         sys_no_gh.mkdir()
         for tool in ("git", "dd", "tr", "env", "sh", "bash"):
             found = shutil.which(tool)
             if found:
                 (sys_no_gh / tool).symlink_to(found)
-        rel_only_env = dict(self.env, PATH=f".:relbin:::{sys_no_gh}:")
+        rel_only_env = dict(no_trusted_env, PATH=f".:relbin:::{sys_no_gh}:")
         r_w_rel = self.run_(installed_wrapper, "status", cwd=rel_cwd, env=rel_only_env)
         self.assertEqual(r_w_rel.returncode, 127, r_w_rel.stderr)
         r_h_rel = self.run_(HELPER, "gh-path", cwd=rel_cwd, env=rel_only_env)
@@ -1075,7 +1104,7 @@ class GitCredentialTest(unittest.TestCase):
         self.assertFalse(rel_hit.exists(), "./gh or relbin/gh was executed from relative PATH")
 
         # Relative entries ahead of valid absolute gh are skipped in favor of absolute gh.
-        rel_mixed_env = dict(self.env, PATH=f".:relbin::{wrap_dir}:{self.t / 'bin'}:{sys_no_gh}:")
+        rel_mixed_env = dict(no_trusted_env, PATH=f".:relbin::{wrap_dir}:{self.t / 'bin'}:{sys_no_gh}:")
         r_h_mix = self.run_(HELPER, "gh-path", cwd=rel_cwd, env=rel_mixed_env)
         self.assertEqual(r_h_mix.returncode, 0, r_h_mix.stderr)
         self.assertEqual(r_h_mix.stdout.strip(), str(self.gh))
@@ -1114,7 +1143,7 @@ class GitCredentialTest(unittest.TestCase):
         path_gh.chmod(0o755)
 
         trusted_env = dict(
-            self.env,
+            no_trusted_env,
             PATH=f"{wrap_dir}:{path_gh_dir}:{self.t / 'bin'}:{sys_no_gh}",
             GROUNDWORK_GH_TRUSTED_PATHS=f"rel/ignored:{trusted_gh}",
         )
@@ -1153,7 +1182,7 @@ class GitCredentialTest(unittest.TestCase):
             f'exec "{installed_wrapper}" "$@"\n'
         )
         earlier_shim.chmod(0o755)
-        fwd_env = dict(self.env, PATH=f"{earlier_dir}:{wrap_dir}:{self.t / 'bin'}:{sys_no_gh}")
+        fwd_env = dict(no_trusted_env, PATH=f"{earlier_dir}:{wrap_dir}:{self.t / 'bin'}:{sys_no_gh}")
 
         # Direct wrapper call: earlier shim is NEVER called (0 invocations).
         res, rec = self._run_wrapper(installed_wrapper, "pr", "list", cwd=sworps_repo, env=fwd_env)
@@ -1166,6 +1195,27 @@ class GitCredentialTest(unittest.TestCase):
         self.assertEqual(r_h_fwd.returncode, 0, r_h_fwd.stderr)
         self.assertEqual(r_h_fwd.stdout.strip(), str(self.gh))
 
+        # Off-PATH wrapper invocation (neither self_dir nor any Groundwork wrapper on PATH)
+        # fails closed with 127 instead of scanning PATH from the front into earlier_shim.
+        off_path_env = dict(no_trusted_env, PATH=f"{earlier_dir}:{self.t / 'bin'}:{sys_no_gh}")
+        r_off = self.run_(WRAPPER, "status", cwd=sworps_repo, env=off_path_env)
+        self.assertEqual(r_off.returncode, 127, r_off.stderr)
+        self.assertFalse(earlier_log.exists(), "off-PATH wrapper scanned PATH from the front into earlier shim")
+
+        # First-run `setup-github-https.sh --install-gh-wrapper` before wrapper_dir/gh exists
+        # anchors past wrapper_dir so it records real gh, never an earlier shim on PATH.
+        fresh_wrap_dir = self.t / "fresh-wrap-bin"
+        first_run_env = dict(no_trusted_env, PATH=f"{earlier_dir}:{fresh_wrap_dir}:{self.t / 'bin'}:{self.host_path}")
+        r_first = self.run_(SETUP, "--map", "jasondockery=jasondockery",
+                            "--map", "SWORPS=jdocker8", "--install-gh-wrapper", fresh_wrap_dir,
+                            env=first_run_env)
+        self.assertEqual(r_first.returncode, 0, r_first.stdout + r_first.stderr)
+        self.assertEqual(
+            self.git("config", "--file", self.owned, "--get-all", KEY).stdout.splitlines(),
+            ["", str(self.installed), f"!{self.gh} auth git-credential"],
+        )
+        self.assertFalse(earlier_log.exists(), "first-run setup invoked or recorded earlier shim")
+
         # Ping-pong simulation: caller invokes earlier shim -> shim calls wrapper ->
         # wrapper scans only AFTER wrap_dir -> invokes self.gh -> terminates in 1 hop.
         res, rec = self._run_wrapper(earlier_shim, "pr", "list", cwd=sworps_repo, env=fwd_env)
@@ -1175,12 +1225,15 @@ class GitCredentialTest(unittest.TestCase):
 
         # When no real gh exists AFTER wrap_dir, wrapper exits 127 without calling earlier shim.
         earlier_log.unlink()
-        no_after_env = dict(self.env, PATH=f"{earlier_dir}:{wrap_dir}:{sys_no_gh}")
+        no_after_env = dict(no_trusted_env, PATH=f"{earlier_dir}:{wrap_dir}:{sys_no_gh}")
         r_no_after = self.run_(installed_wrapper, "status", cwd=sworps_repo, env=no_after_env)
         self.assertEqual(r_no_after.returncode, 127, r_no_after.stderr)
         self.assertFalse(earlier_log.exists(), "wrapper fell back to earlier shim when no later gh existed")
 
-        # Pathological ping-pong shim AFTER wrap_dir (via GROUNDWORK_GH) is bounded by depth guard.
+        # Pathological ping-pong shim via GROUNDWORK_GH:
+        # (a) On a mapped-owner command (`gh pr list`), the `auth token` probe sets
+        #     GROUNDWORK_GH_WRAPPER_SEEN=1 and propagates exit 127 immediately (1 hop, no bounce).
+        # (b) On a pass-through command (`gh status`), the depth guard bounds it to <=5 hops.
         evil_after = self.t / "evil-after-gh"
         evil_after_log = self.t / "evil-after.log"
         evil_after.write_text(
@@ -1189,6 +1242,12 @@ class GitCredentialTest(unittest.TestCase):
             f'exec "{installed_wrapper}" "$@"\n'
         )
         evil_after.chmod(0o755)
+        r_mapped_loop = self.run_(installed_wrapper, "pr", "list", cwd=sworps_repo,
+                                  env=dict(fwd_env, GROUNDWORK_GH=str(evil_after)))
+        self.assertEqual(r_mapped_loop.returncode, 127, r_mapped_loop.stderr)
+        self.assertEqual(len(evil_after_log.read_text().splitlines()), 1,
+                         "mapped-owner auth token probe did not fail fast on exit 127")
+        evil_after_log.unlink()
         r_loop = self.run_(installed_wrapper, "status", cwd=sworps_repo,
                            env=dict(fwd_env, GROUNDWORK_GH=str(evil_after)))
         self.assertEqual(r_loop.returncode, 127, r_loop.stderr)
@@ -1212,7 +1271,7 @@ class GitCredentialTest(unittest.TestCase):
             f'exec "{self.gh}" "$@"\n'
         )
         nested_gh.chmod(0o755)
-        nested_env = dict(self.env, PATH=f"{wrap_dir}:{nested_dir}:{self.host_path}")
+        nested_env = dict(no_trusted_env, PATH=f"{wrap_dir}:{nested_dir}:{self.host_path}")
         res, rec = self._run_wrapper(installed_wrapper, "nested-test", cwd=sworps_repo, env=nested_env)
         self.assertEqual(res.returncode, 0, res.stderr)
         # The nested gh call routed to jasondockery!

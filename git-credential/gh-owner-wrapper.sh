@@ -163,7 +163,9 @@ find_real_gh() {
       fi
     done
   fi
-  [ "$anchor_found" = 1 ] || after_anchor=1
+  # Fail closed when no safe anchor (self_dir or a Groundwork wrapper) is on
+  # PATH: never scan PATH from the front, which could execute an earlier shim.
+  [ "$anchor_found" = 1 ] || return 1
   rest=${PATH:-}
   while [ -n "$rest" ]; do
     case "$rest" in
@@ -614,7 +616,12 @@ valid_owner "$owner" || exec_real_gh "$@"
 account=$(gcfg --get "ghaccount.$owner") || exec_real_gh "$@"
 valid_account "$account" || exec_real_gh "$@"
 
-token=$(GROUNDWORK_GH_WRAPPER_SEEN=1 GH_PROMPT_DISABLED=1 "$real_gh" auth token --hostname github.com --user "$account" </dev/null 2>/dev/null) || exec_real_gh "$@"
+token_rc=0
+token=$(GROUNDWORK_GH_WRAPPER_SEEN=1 GH_PROMPT_DISABLED=1 "$real_gh" auth token --hostname github.com --user "$account" </dev/null 2>/dev/null) || token_rc=$?
+if [ "$token_rc" -eq 127 ]; then
+  exit 127
+fi
+[ "$token_rc" -eq 0 ] || exec_real_gh "$@"
 case "$token" in
   ''|*[[:space:]]*) exec_real_gh "$@" ;;
 esac

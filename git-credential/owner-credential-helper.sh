@@ -17,15 +17,21 @@
 set -u
 
 # Fail-closed re-entry circuit breaker (zero child spawns).
+# On `get`, emit `quit=1` so git stops instead of falling through to the next
+# credential helper (fail closed). Keep `gh-path` stdout empty on trip.
+# Wrapper allows depth 0..4 and execs real_gh at depth 1..5, so the helper
+# accepts 0..5 (a git HTTPS lookup inside the 5th nested gh still succeeds).
 if [ "${GROUNDWORK_GH_WRAPPER_SEEN:-}" = "1" ]; then
   printf 'owner-credential-helper: re-entry detected (GROUNDWORK_GH_WRAPPER_SEEN=1)\n' >&2
+  [ "${1:-}" = get ] && printf 'quit=1\n'
   exit 127
 fi
 _gw_depth=${GROUNDWORK_GH_WRAPPER_DEPTH:-0}
 case "$_gw_depth" in
-  0|1|2|3|4) ;;
+  0|1|2|3|4|5) ;;
   *)
     printf 'owner-credential-helper: re-entry depth limit reached (GROUNDWORK_GH_WRAPPER_DEPTH=%s)\n' "$_gw_depth" >&2
+    [ "${1:-}" = get ] && printf 'quit=1\n'
     exit 127
     ;;
 esac
@@ -103,10 +109,23 @@ resolve_mise_shim() {
 # gh lookup order: GROUNDWORK_GH (absolute only), global `groundwork.ghPath`
 # (absolute only), the mise shim (preferring its underlying installed binary
 # over the shim), trusted system locations, then absolute PATH entries strictly
-# AFTER dirname "$self" (or after the first Groundwork wrapper on PATH if self
-# is not on PATH), skipping any Groundwork gh wrapper.
+# AFTER an anchor directory (--after-dir DIR, dirname "$self", or the first
+# Groundwork wrapper on PATH). If no anchor is on PATH, fail closed (return 1)
+# rather than scanning PATH from the front.
+_dir_matches_anchor() {
+  local dir=$1 anchor=$2
+  [ -n "$anchor" ] || return 1
+  if [ -d "$anchor" ] && [ "$dir" -ef "$anchor" ]; then
+    return 0
+  fi
+  [ "${dir%/}" = "${anchor%/}" ]
+}
+
 gh_path() {
-  local p rest dir cand anchor_found=0 anchor_is_self=0 after_anchor=0
+  local anchor_dir="" p rest dir cand anchor_found=0 anchor_mode="" after_anchor=0
+  if [ "${1:-}" = "--after-dir" ]; then
+    anchor_dir=${2:-}
+  fi
   for p in "${GROUNDWORK_GH:-}" "$(gcfg --get groundwork.ghPath)" \
            "${HOME:+$HOME/.local/share/mise/shims/gh}"; do
     if is_real_gh "$p"; then resolve_mise_shim "$p"; return 0; fi
@@ -119,22 +138,21 @@ gh_path() {
     esac
     if is_real_gh "$p"; then resolve_mise_shim "$p"; return 0; fi
   done
-  rest=${PATH:-}
-  while [ -n "$rest" ]; do
-    case "$rest" in
-      *:*) dir=${rest%%:*}; rest=${rest#*:} ;;
-      *)   dir=$rest; rest= ;;
-    esac
-    case "$dir" in
-      /*) ;;
-      *) continue ;;
-    esac
-    if [ -n "$self_dir" ] && [ "$dir" -ef "$self_dir" ]; then
-      anchor_found=1
-      anchor_is_self=1
-      break
-    fi
-  done
+  if [ -n "$anchor_dir" ]; then
+    rest=${PATH:-}
+    while [ -n "$rest" ]; do
+      case "$rest" in
+        *:*) dir=${rest%%:*}; rest=${rest#*:} ;;
+        *)   dir=$rest; rest= ;;
+      esac
+      case "$dir" in /*) ;; *) continue ;; esac
+      if _dir_matches_anchor "$dir" "$anchor_dir"; then
+        anchor_found=1
+        anchor_mode=arg
+        break
+      fi
+    done
+  fi
   if [ "$anchor_found" = 0 ]; then
     rest=${PATH:-}
     while [ -n "$rest" ]; do
@@ -142,17 +160,30 @@ gh_path() {
         *:*) dir=${rest%%:*}; rest=${rest#*:} ;;
         *)   dir=$rest; rest= ;;
       esac
-      case "$dir" in
-        /*) ;;
-        *) continue ;;
-      esac
-      if is_gh_wrapper "$dir/gh"; then
+      case "$dir" in /*) ;; *) continue ;; esac
+      if [ -n "$self_dir" ] && [ "$dir" -ef "$self_dir" ]; then
         anchor_found=1
+        anchor_mode=self
         break
       fi
     done
   fi
-  [ "$anchor_found" = 1 ] || after_anchor=1
+  if [ "$anchor_found" = 0 ]; then
+    rest=${PATH:-}
+    while [ -n "$rest" ]; do
+      case "$rest" in
+        *:*) dir=${rest%%:*}; rest=${rest#*:} ;;
+        *)   dir=$rest; rest= ;;
+      esac
+      case "$dir" in /*) ;; *) continue ;; esac
+      if is_gh_wrapper "$dir/gh"; then
+        anchor_found=1
+        anchor_mode=wrapper
+        break
+      fi
+    done
+  fi
+  [ "$anchor_found" = 1 ] || return 1
   rest=${PATH:-}
   while [ -n "$rest" ]; do
     case "$rest" in
@@ -164,13 +195,11 @@ gh_path() {
       *) continue ;;
     esac
     if [ "$after_anchor" = 0 ]; then
-      if [ "$anchor_is_self" = 1 ]; then
-        if [ "$dir" -ef "$self_dir" ]; then
-          after_anchor=1
-        fi
-      elif is_gh_wrapper "$dir/gh"; then
-        after_anchor=1
-      fi
+      case "$anchor_mode" in
+        arg)     _dir_matches_anchor "$dir" "$anchor_dir" && after_anchor=1 ;;
+        self)    [ "$dir" -ef "$self_dir" ] && after_anchor=1 ;;
+        wrapper) is_gh_wrapper "$dir/gh" && after_anchor=1 ;;
+      esac
       continue
     fi
     cand="$dir/gh"
@@ -231,6 +260,6 @@ get() {
 case "${1:-}" in
   get) get; exit 0 ;;
   store|erase) cat >/dev/null; exit 0 ;;
-  gh-path) gh_path ;;
+  gh-path) shift; gh_path "$@" ;;
   *) echo "usage: $0 get|store|erase|gh-path" >&2; exit 64 ;;
 esac

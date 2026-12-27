@@ -355,6 +355,75 @@ class ResourceWatchTest(unittest.TestCase):
                 time.sleep(0.05)
             self.assertFalse(alive, f"grandchild PID {grandchild_pid} survived timeout as orphan")
 
+        # 3b. dispatch_notifications timeout also reaps grandchild processes.
+        notify_pid_file = self.home / "notify-grandchild.pid"
+        spawn_notify_grandchild = (
+            "import subprocess, sys, time; "
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            f"open({str(notify_pid_file)!r}, 'w').write(str(p.pid)); "
+            "time.sleep(30)"
+        )
+        note = rw.dispatch_notifications(
+            [{"fingerprint": "fp1", "severity": "warn", "finding": "test"}],
+            [sys.executable, "-c", spawn_notify_grandchild],
+            timeout_seconds=0.3,
+        )
+        self.assertIn("timed out", note or "")
+        if os.name == "posix" and notify_pid_file.exists():
+            notify_gpid = int(notify_pid_file.read_text().strip())
+            deadline = time.monotonic() + 2.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(notify_gpid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            self.assertFalse(alive, f"notifier grandchild PID {notify_gpid} survived timeout")
+
+        # 3c. KeyboardInterrupt during _run_bounded_subprocess tears down the whole process group.
+        intr_pid_file = self.home / "intr-grandchild.pid"
+        spawn_intr_grandchild = (
+            "import subprocess, sys, time; "
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            f"open({str(intr_pid_file)!r}, 'w').write(str(p.pid)); "
+            "time.sleep(30)"
+        )
+        orig_popen = rw.subprocess.Popen
+
+        class _InterruptPopen(orig_popen):
+            def communicate(self, input=None, timeout=None):
+                deadline = time.monotonic() + 2.0
+                while not intr_pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                if not getattr(self, "_raised_intr", False):
+                    self._raised_intr = True
+                    raise KeyboardInterrupt("simulated interrupt")
+                return super().communicate(input=input, timeout=timeout)
+
+        rw.subprocess.Popen = _InterruptPopen
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                rw._run_bounded_subprocess(
+                    [sys.executable, "-c", spawn_intr_grandchild],
+                    timeout_seconds=5.0,
+                )
+        finally:
+            rw.subprocess.Popen = orig_popen
+        if os.name == "posix" and intr_pid_file.exists():
+            intr_gpid = int(intr_pid_file.read_text().strip())
+            deadline = time.monotonic() + 2.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(intr_gpid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            self.assertFalse(alive, f"grandchild PID {intr_gpid} survived KeyboardInterrupt")
+
         # 4. Invalid JSON.
         res_bad = rw.run_work_repo_doctor_hook([sys.executable, "-c", "print('not-json')"])
         self.assertEqual(res_bad.status, "invalid_json")

@@ -278,21 +278,21 @@ def _run_bounded_subprocess(
     }
     if os.name == "posix":
         popen_kwargs["start_new_session"] = True
-    proc = subprocess.Popen(command, **popen_kwargs)
-    try:
-        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        _kill_process_group(proc.pid)
+    with subprocess.Popen(command, **popen_kwargs) as proc:
         try:
-            proc.kill()
-        except OSError:
-            pass
-        try:
-            proc.communicate(timeout=1.0)
-        except Exception:
-            pass
-        raise exc
-    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+            stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+        except BaseException:
+            _kill_process_group(proc.pid)
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=1.0)
+            except Exception:
+                pass
+            raise
+        return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
 def run_work_repo_doctor_hook(
