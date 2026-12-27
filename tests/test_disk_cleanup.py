@@ -1843,6 +1843,52 @@ class ReportTest(Fixture):
         for pid in (self.state / "du.pid").read_text().split():
             self.assert_process_gone(int(pid))
 
+    def test_home_behind_parent_symlink_still_rolls_up_code_and_cache(self):
+        real_parent = self.root / "real-parent"
+        real_home = real_parent / "home"
+        (real_home / "code/app").mkdir(parents=True)
+        (real_home / ".cache/big").mkdir(parents=True)
+        sym_parent = self.root / "sym-parent"
+        sym_parent.symlink_to(real_parent)
+        sym_home = sym_parent / "home"
+        self.write_tool("du", textwrap.dedent(f"""\
+            #!/bin/bash
+            for arg in "$@"; do
+              case "$arg" in
+                -*) continue ;;
+                {sym_home}/.cache/big) printf '5300000\\t%s\\n' "$arg" ;;
+                {sym_home}/code/app) printf '128\\t%s\\n' "$arg" ;;
+                *) printf '8\\t%s\\n' "$arg" ;;
+              esac
+            done
+            """))
+        output = self.report(HOME=str(sym_home))
+        home_part = output.split("Biggest folders under ~:")[1].split("Biggest folders under ~/code:")[0]
+        code_part = output.split("Biggest folders under ~/code:")[1].split("Biggest folders under ~/.cache:")[0]
+        cache_part = output.split("Biggest folders under ~/.cache:")[1]
+        self.assertIn("~/code\n", home_part)
+        self.assertIn("~/.cache\n", home_part)
+        self.assertIn("~/code/app\n", code_part)
+        self.assertIn("~/.cache/big\n", cache_part)
+        self.assertNotIn(str(real_parent), cache_part)
+
+    def test_cache_symlink_to_home_does_not_steal_home_folders(self):
+        self.fill(self.home / "docs/f", 16)
+        (self.home / ".cache").symlink_to(self.home)
+        output = self.report()
+        home_part = output.split("Biggest folders under ~:")[1].split("Biggest folders under ~/code:")[0]
+        self.assertIn("~/docs\n", home_part)
+        self.assertNotIn("Biggest folders under ~/.cache:", output)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read chmod 000 directories")
+    def test_unreadable_cache_folder_reports_incomplete_list(self):
+        cache_dir = self.home / ".cache"
+        self.fill(cache_dir / "secret/f", 16)
+        cache_dir.chmod(0o000)
+        self.addCleanup(lambda: cache_dir.chmod(0o700))
+        output = self.report()
+        self.assertIn("A folder could not be listed, so these lists can be incomplete.", output)
+
     def test_a_home_with_no_folders_measures_nothing(self):
         shutil.rmtree(self.home / ".npm")
         shutil.rmtree(self.home / ".Trash")

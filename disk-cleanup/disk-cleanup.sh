@@ -1279,7 +1279,7 @@ dc_scan_worker() { # NUL-separated folder list [NUL-separated cache loose files]
 
 dc_report_folders() {
   local status=0 list raw home_rows code_rows cache_rows cache_files cache_files_raw cache_total_file cache_total
-  local code_root="$HOME/code" code_scan="" cache_root="$HOME/.cache" cache_scan="" unfinished path_line list_failed=0
+  local home_real="" code_root="$HOME/code" code_scan="" code_real="" cache_root="$HOME/.cache" cache_scan="" unfinished path_line list_failed=0
   dc_temp
   list="$dc_tempfile"
   : >"$list"
@@ -1298,14 +1298,35 @@ dc_report_folders() {
   : >"$cache_files"
   : >"$cache_files_raw"
   : >"$cache_total_file"
+  home_real="$(cd -P -- "$HOME" 2>/dev/null && pwd -P)" || home_real="$HOME"
   # A real ~/code or ~/.cache is measured by its direct children, so it is not
-  # walked twice. A symlinked one is not a folder under HOME, and its children are
-  # measured where they really live.
+  # walked twice. Keep the logical path when it is not itself a symlink so a
+  # symlinked parent of HOME does not break roll-up or display. A symlinked one
+  # is not a folder under HOME, and its children are measured where they live.
   if [[ -d "$code_root" ]]; then
-    code_scan="$(cd -P -- "$code_root" 2>/dev/null && pwd -P)" || code_scan=""
+    if [[ ! -L "$code_root" ]]; then
+      code_scan="$code_root"
+    elif ! code_scan="$(cd -P -- "$code_root" 2>/dev/null && pwd -P)"; then
+      code_scan=""
+      list_failed=1
+    fi
+  fi
+  if [[ -n "$code_scan" && ("$code_scan" == "$HOME" || "$code_scan" == "$home_real") ]]; then
+    code_scan=""
+  fi
+  if [[ -n "$code_scan" ]]; then
+    code_real="$(cd -P -- "$code_scan" 2>/dev/null && pwd -P)" || code_real="$code_scan"
   fi
   if [[ -d "$cache_root" ]]; then
-    cache_scan="$(cd -P -- "$cache_root" 2>/dev/null && pwd -P)" || cache_scan=""
+    if [[ ! -L "$cache_root" ]]; then
+      cache_scan="$cache_root"
+    elif ! cache_scan="$(cd -P -- "$cache_root" 2>/dev/null && pwd -P)"; then
+      cache_scan=""
+      list_failed=1
+    fi
+  fi
+  if [[ -n "$cache_scan" && ("$cache_scan" == "$HOME" || "$cache_scan" == "$home_real" || "$cache_scan" == "$code_scan" || (-n "$code_real" && "$cache_scan" == "$code_real")) ]]; then
+    cache_scan=""
   fi
   status=0
   dc_query "list folders" find "$HOME" -mindepth 1 -maxdepth 1 -type d ! -path "$code_root" ! -path "$cache_root" -print0 || status=$?
@@ -1315,7 +1336,7 @@ dc_report_folders() {
     dc_query "list code folders" find "$code_scan" -mindepth 1 -maxdepth 1 -type d -print0 || status=$?
     if [[ "$status" -eq 0 ]]; then cat "$dc_output" >>"$list"; else list_failed=1; fi
   fi
-  if [[ -n "$cache_scan" && "$cache_scan" != "$HOME" && "$cache_scan" != "$code_scan" ]]; then
+  if [[ -n "$cache_scan" ]]; then
     status=0
     dc_query "list cache folders" find "$cache_scan" -mindepth 1 -maxdepth 1 -type d -print0 || status=$?
     if [[ "$status" -eq 0 ]]; then cat "$dc_output" >>"$list"; else list_failed=1; fi
