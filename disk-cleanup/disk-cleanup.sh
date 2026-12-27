@@ -996,10 +996,15 @@ dc_note_failure() { # title
 dc_act() { # index
   local title="${dc_step_titles[$1]}" fn="${dc_step_ids[$1]//-/_}" status=0
   DC_ACT_TEXT=""
+  DC_ACT_STATUS="cleared"
   "dc_act_$fn" || status=$?
   case "$status" in
     0)
-      printf '  %s: cleared.%s\n' "$title" "${DC_ACT_TEXT:+ $DC_ACT_TEXT}"
+      if [[ "$DC_ACT_STATUS" == nothing ]]; then
+        printf '  %s: %s\n' "$title" "${DC_ACT_TEXT:-nothing to clear.}"
+      else
+        printf '  %s: cleared.%s\n' "$title" "${DC_ACT_TEXT:+ $DC_ACT_TEXT}"
+      fi
       ;;
     77)
       dc_note_failure "$title"
@@ -1261,14 +1266,20 @@ dc_print_top() { # heading file
 # Runs in its own process group under one deadline. Each folder gets its own du,
 # so a stopped scan keeps every folder that finished: du buffers its output and a
 # single du over the whole home folder would lose all of it.
-dc_scan_worker() { # NUL-separated folder list
+dc_scan_worker() { # NUL-separated folder list [NUL-separated cache loose files] [cache loose output]
   local status=0
-  nice -n 10 xargs -0 -n 1 -P "$DC_SCAN_JOBS" du -xsk -- <"$1" || status=$?
+  if [[ -s "$1" ]]; then
+    nice -n 10 xargs -0 -n 1 -P "$DC_SCAN_JOBS" du -xsk -- <"$1" || status=$?
+  fi
+  if [[ -n "${2:-}" && -s "$2" ]]; then
+    nice -n 10 xargs -0 du -xsk -- <"$2" >"$3" || status=$?
+  fi
   [[ "$status" -eq 0 ]] || return 1
 }
 
 dc_report_folders() {
-  local status=0 list raw home_rows code_rows code_root="$HOME/code" code_scan="" unfinished path_line list_failed=0
+  local status=0 list raw home_rows code_rows cache_rows cache_files cache_files_raw cache_total_file cache_total
+  local home_real="" code_root="$HOME/code" code_scan="" code_real="" cache_root="$HOME/.cache" cache_scan="" unfinished path_line list_failed=0
   dc_temp
   list="$dc_tempfile"
   : >"$list"
@@ -1277,27 +1288,75 @@ dc_report_folders() {
   : >"$raw"
   home_rows="$raw.home"
   code_rows="$raw.code"
+  cache_rows="$raw.cache"
+  cache_files="$raw.cache-files"
+  cache_files_raw="$raw.cache-files-raw"
+  cache_total_file="$raw.cache-total"
   : >"$home_rows"
   : >"$code_rows"
-  # A real ~/code is measured by its children, so it is not walked twice. A
-  # symlinked one is not a folder under HOME, and its children are measured where
-  # they really live.
+  : >"$cache_rows"
+  : >"$cache_files"
+  : >"$cache_files_raw"
+  : >"$cache_total_file"
+  home_real="$(cd -P -- "$HOME" 2>/dev/null && pwd -P)" || home_real="$HOME"
+  # A real ~/code or ~/.cache is measured by its direct children, so it is not
+  # walked twice. Keep the logical path when it is not itself a symlink so a
+  # symlinked parent of HOME does not break roll-up or display. A symlinked one
+  # is not a folder under HOME, and its children are measured where they live.
   if [[ -d "$code_root" ]]; then
-    code_scan="$(cd -P -- "$code_root" 2>/dev/null && pwd -P)" || code_scan=""
+    if [[ ! -L "$code_root" ]]; then
+      code_scan="$code_root"
+    elif ! code_scan="$(cd -P -- "$code_root" 2>/dev/null && pwd -P)"; then
+      code_scan=""
+      list_failed=1
+    fi
+  fi
+  if [[ -n "$code_scan" && ("$code_scan" == "$HOME" || "$code_scan" == "$home_real") ]]; then
+    code_scan=""
+  fi
+  if [[ -n "$code_scan" ]]; then
+    code_real="$(cd -P -- "$code_scan" 2>/dev/null && pwd -P)" || code_real="$code_scan"
+  fi
+  if [[ -d "$cache_root" ]]; then
+    if [[ ! -L "$cache_root" ]]; then
+      cache_scan="$cache_root"
+    elif ! cache_scan="$(cd -P -- "$cache_root" 2>/dev/null && pwd -P)"; then
+      cache_scan=""
+      list_failed=1
+    fi
+  fi
+  if [[ -n "$cache_scan" && ("$cache_scan" == "$HOME" || "$cache_scan" == "$home_real" || "$cache_scan" == "$code_scan" || (-n "$code_real" && "$cache_scan" == "$code_real")) ]]; then
+    cache_scan=""
   fi
   status=0
-  dc_query "list folders" find "$HOME" -mindepth 1 -maxdepth 1 -type d ! -path "$code_root" -print0 || status=$?
+  dc_query "list folders" find "$HOME" -mindepth 1 -maxdepth 1 -type d ! -path "$code_root" ! -path "$cache_root" -print0 || status=$?
   if [[ "$status" -eq 0 ]]; then cat "$dc_output" >>"$list"; else list_failed=1; fi
   if [[ -n "$code_scan" ]]; then
     status=0
     dc_query "list code folders" find "$code_scan" -mindepth 1 -maxdepth 1 -type d -print0 || status=$?
     if [[ "$status" -eq 0 ]]; then cat "$dc_output" >>"$list"; else list_failed=1; fi
   fi
-  status=0
-  if [[ -s "$list" ]]; then
-    dc_bounded "measure folders" "$DC_REPORT_DEADLINE_SECONDS" "$raw" dc_scan_worker "$list" || status=$?
+  if [[ -n "$cache_scan" ]]; then
+    status=0
+    dc_query "list cache folders" find "$cache_scan" -mindepth 1 -maxdepth 1 -type d -print0 || status=$?
+    if [[ "$status" -eq 0 ]]; then cat "$dc_output" >>"$list"; else list_failed=1; fi
+    status=0
+    dc_query "list cache files" find "$cache_scan" -mindepth 1 -maxdepth 1 -type f -print0 || status=$?
+    if [[ "$status" -eq 0 ]]; then cat "$dc_output" >>"$cache_files"; else list_failed=1; fi
   fi
-  LC_ALL=C awk -v home="$HOME/" -v code="$code_scan/" -v home_rows="$home_rows" -v code_rows="$code_rows" '
+  status=0
+  if [[ -s "$list" || -s "$cache_files" ]]; then
+    dc_bounded "measure folders" "$DC_REPORT_DEADLINE_SECONDS" "$raw" dc_scan_worker "$list" "$cache_files" "$cache_files_raw" || status=$?
+  fi
+  LC_ALL=C awk \
+    -v home="$HOME/" \
+    -v code="$code_scan/" \
+    -v cache="$cache_scan/" \
+    -v home_rows="$home_rows" \
+    -v code_rows="$code_rows" \
+    -v cache_rows="$cache_rows" \
+    -v cache_files_raw="$cache_files_raw" \
+    -v cache_total_file="$cache_total_file" '
     function direct_child(path, parent, rest) {
       if (index(path, parent) != 1) return 0
       rest = substr(path, length(parent) + 1)
@@ -1312,15 +1371,35 @@ dc_report_folders() {
         print size "\t" path > code_rows
         code_total += size
         code_seen = 1
+      } else if (cache != "/" && direct_child(path, cache)) {
+        print size "\t" path > cache_rows
+        cache_total += size
+        cache_seen = 1
       } else if (direct_child(path, home)) {
         print size "\t" path > home_rows
       }
     }
     END {
+      if (cache != "/" && cache_files_raw != "") {
+        while ((getline line < cache_files_raw) > 0) {
+          if (index(line, "\t") == 0) continue
+          size = substr(line, 1, index(line, "\t") - 1)
+          if (size !~ /^[0-9]+$/) continue
+          cache_total += size
+          cache_seen = 1
+        }
+        close(cache_files_raw)
+      }
       if (code_seen && code == home "code/") print code_total "\t" home "code" > home_rows
+      if (cache_seen && cache == home ".cache/") print cache_total "\t" home ".cache" > home_rows
+      print (cache_total + 0) > cache_total_file
     }' "$raw"
+  cache_total="$(cat "$cache_total_file")"
   dc_print_top "Biggest folders under ~:" "$home_rows"
   dc_print_top "Biggest folders under ~/code:" "$code_rows"
+  if [[ "$cache_total" =~ ^[0-9]+$ && "$cache_total" -ge $((DC_CACHE_BREAKDOWN_MIB * 1024)) ]]; then
+    dc_print_top "Biggest folders under ~/.cache:" "$cache_rows"
+  fi
   case "$status" in
     0) ;;
     124)

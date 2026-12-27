@@ -94,6 +94,13 @@ dc_docker_is_empty_size() { # size text such as 0B or 0B (0%)
   return 1
 }
 
+dc_docker_is_zero_total() { # cleaned Total line from docker prune
+  local value="${1##*:}"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  dc_docker_is_empty_size "$value"
+}
+
 dc_plan_docker_build_cache() {
   dc_docker_usable || return 0
   if ! dc_docker_df_row "Build Cache"; then
@@ -120,11 +127,21 @@ dc_docker_still_usable() {
 }
 
 dc_act_docker_build_cache() {
-  local status=0
+  local status=0 total_line=""
   dc_docker_still_usable || return "$?"
   dc_mutate "docker builder prune" docker builder prune --all --force --filter "until=$DC_DOCKER_BUILD_CACHE_AGE" || status=$?
   [[ "$status" -eq 0 ]] || return "$status"
-  DC_ACT_TEXT="$(grep -E '^Total' "$dc_output" | tail -n 1 | dc_clean_text | tr '\t' ' ' || true)"
+  total_line="$(grep -E '^Total' "$dc_output" | tail -n 1 | dc_clean_text | tr '\t' ' ' || true)"
+  if [[ -n "$total_line" ]] && dc_docker_is_zero_total "$total_line"; then
+    DC_ACT_STATUS="nothing"
+    if dc_docker_df_row "Build Cache" && ! dc_docker_is_empty_size "$dc_df_size"; then
+      DC_ACT_TEXT="nothing over $DC_DOCKER_BUILD_CACHE_AGE to clear (0B freed; $dc_df_size recent cache kept)."
+    else
+      DC_ACT_TEXT="nothing over $DC_DOCKER_BUILD_CACHE_AGE to clear (0B freed)."
+    fi
+    return 0
+  fi
+  DC_ACT_TEXT="$total_line"
 }
 
 # An identity for what image prune would act on: every image and every container,
@@ -348,6 +365,11 @@ dc_plan_trash() {
   dc_measure_kib "$dc_trash_items" || status=$?
   if [[ "$status" -ne 0 ]]; then
     DC_PLAN_TEXT="its size could not be measured, which on macOS usually means this terminal lacks Full Disk Access; Finder can still empty it"
+    return 0
+  fi
+  if [[ "$dc_kib" -eq 0 ]]; then
+    DC_PLAN_STATE="nothing"
+    DC_PLAN_TEXT="$count item(s), 0 KiB to free"
     return 0
   fi
   DC_PLAN_KEY="$(LC_ALL=C tr '\0' '\n' <"$dc_trash_list_file" | LC_ALL=C sort | cksum) $dc_kib"
