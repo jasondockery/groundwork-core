@@ -1280,6 +1280,167 @@ class GitCredentialTest(unittest.TestCase):
         cred_map = dict(line.split("=", 1) for line in nested_cred_out.read_text().splitlines())
         self.assertEqual((cred_map["username"], cred_map["password"]), ("jdocker8", "tok-jdocker8"))
 
+    # `[ghaccount] default = <account>`: unmapped owners and ownerless gh
+    # commands use the default account instead of gh's active one, explicit
+    # owner maps still win, and an unresolvable account fails closed.
+    # gh's active account (first in FAKE_GH_ACCOUNTS) is work-user throughout,
+    # so any pass-through would visibly run as work-user.
+    def map_(self, default=None):
+        self.env["FAKE_GH_ACCOUNTS"] = "work-user personal-user"
+        self.wrap_dir = self.t / "wrap-bin"
+        self.wrap_env = dict(self.env, PATH=f"{self.wrap_dir}:{self.env['PATH']}")
+        self.oss = self.repo("oss", "https://github.com/oss-org/project.git")
+        self.work = self.repo("work", "https://github.com/work-org/app.git")
+        args = ["--map", "personal-user=personal-user", "--map", "work-org=work-user",
+                "--install-gh-wrapper", self.wrap_dir]
+        if default:
+            args += ["--map", f"default={default}"]
+        r = self.run_(SETUP, *args, env=self.wrap_env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def wgh(self, *args, cwd=None, accounts=None, **extra):
+        env = dict(self.wrap_env, **extra)
+        if accounts is not None:
+            env["FAKE_GH_ACCOUNTS"] = accounts
+        res, rec = self._run_wrapper("gh", *args, cwd=cwd or self.oss, env=env)
+        self.assertNotIn("tok-", res.stdout + res.stderr)
+        return res, rec
+
+    def assert_token(self, args, token, **kw):
+        res, rec = self.wgh(*args, **kw)
+        self.assertEqual(res.returncode, 0, (args, res.stderr))
+        self.assertEqual((rec.get("GH_TOKEN_SET"), rec.get("GH_TOKEN_VAL")), ("1", token), args)
+
+    def assert_passthrough(self, args, **kw):
+        res, rec = self.wgh(*args, **kw)
+        self.assertEqual(res.returncode, 0, (args, res.stderr))
+        self.assertEqual(rec.get("GH_TOKEN_SET"), "", args)
+        return rec
+
+    def assert_refused(self, args, needle, **kw):
+        res, rec = self.wgh(*args, **kw)
+        self.assertEqual(res.returncode, 4, (args, res.stderr))
+        self.assertEqual(rec, {}, f"real gh ran for {args}")  # fails before exec
+        self.assertIn(needle, res.stderr, args)
+
+    def fill_env(self, path, accounts=None, probe=None):
+        env = dict(self.env)
+        if accounts is not None:
+            env["FAKE_GH_ACCOUNTS"] = accounts
+        if probe:
+            env["GROUNDWORK_CREDENTIAL_PROBE"] = probe
+        return self.git("credential", "fill", env=env,
+                        input=f"protocol=https\nhost=github.com\npath={path}\n\n")
+
+    def test_explicit_owner_map_overrides_default(self):
+        self.map_(default="personal-user")
+        for args in (["pr", "list", "-R", "work-org/app"], ["repo", "view", "Work-Org/app"],
+                     ["api", "repos/work-org/app/pulls"],
+                     ["pr", "view", "https://github.com/work-org/app/pull/1"]):
+            self.assert_token(args, "tok-work-user")
+        self.assert_token(["pr", "list"], "tok-work-user", cwd=self.work)
+        got = dict(l.split("=", 1) for l in self.fill_env("work-org/app.git").stdout.splitlines())
+        self.assertEqual((got["username"], got["password"]), ("work-user", "tok-work-user"))
+
+    def test_explicit_owner_missing_token_fails_closed_despite_default(self):
+        self.map_(default="personal-user")
+        # work-user is logged out; personal-user (the default) still has a token.
+        for args in (["pr", "list", "-R", "work-org/app"], ["api", "repos/work-org/app"]):
+            self.assert_refused(args, "ghaccount.work-org maps to gh account work-user, but gh has no token",
+                                accounts="personal-user")
+        self.assert_refused(["pr", "list"], "gh auth login -h github.com (sign in as work-user)",
+                            cwd=self.work, accounts="personal-user")
+        r = self.fill_env("work-org/app.git", accounts="personal-user")
+        self.assertEqual(r.returncode, 128, r.stdout)
+        self.assertIn("owner work-org maps to gh account work-user", r.stderr)
+        self.assertNotIn("tok-", r.stdout + r.stderr)
+
+    def test_unmapped_owner_routes_to_default(self):
+        self.map_(default="personal-user")
+        for args in (["pr", "list", "-R", "oss-org/project"], ["repo", "view", "oss-org/project"],
+                     ["repo", "view", "1digit-org/lib"], ["api", "repos/oss-org/project/pulls"],
+                     ["issue", "view", "https://github.com/oss-org/project/issues/7"],
+                     ["search", "prs", "--owner", "oss-org"]):
+            self.assert_token(args, "tok-personal-user", cwd=self.work)
+        self.assert_token(["pr", "list"], "tok-personal-user", cwd=self.oss)
+        self.assert_token(["pr", "list"], "tok-personal-user", cwd=self.work,
+                          GH_REPO="oss-org/project")
+        # The reserved key: an owner literally named `default` uses the default account.
+        self.assert_token(["repo", "view", "default/repo"], "tok-personal-user")
+        # The HTTPS credential helper applies the same default (including probe mode).
+        for path in ("oss-org/project.git", "1digit-org/lib.git"):
+            got = dict(l.split("=", 1) for l in self.fill_env(path).stdout.splitlines())
+            self.assertEqual((got["username"], got["password"]), ("personal-user", "tok-personal-user"), path)
+        r = self.run_(self.installed, "get", env=dict(self.env, GROUNDWORK_CREDENTIAL_PROBE="nonce-1"),
+                      input="protocol=https\nhost=github.com\npath=oss-org/project\n\n")
+        self.assertEqual((r.returncode, r.stdout), (0, "username=personal-user\npassword=nonce-1\n"))
+        # Not a GitHub owner at all: still nothing from our helper.
+        r = self.run_(self.installed, "get", input="protocol=https\nhost=github.com\npath=a_b/c\n\n")
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        # Setup's nonce probe and the doctor accept the reserved key.
+        res = self.check(rc=0)
+        self.assertIn("ok: default uses personal-user (outside any repository)", res.stdout)
+
+    def test_ownerless_command_routes_to_default_unless_env_token(self):
+        self.map_(default="personal-user")
+        for args in (["search", "issues", "fix"], ["status"], ["gist", "list"], ["repo", "list"],
+                     ["repo", "create", "new-repo"], ["org", "list"]):
+            self.assert_token(args, "tok-personal-user", cwd=self.work)
+        # Outside any repository even repo-scoped commands are ownerless.
+        self.assert_token(["api", "user"], "tok-personal-user", cwd=self.t)
+        self.assert_token(["pr", "list"], "tok-personal-user", cwd=self.t)
+        # Caller tokens always win, untouched.
+        rec = self.assert_passthrough(["search", "issues", "fix"], GITHUB_TOKEN="caller-tok")
+        self.assertEqual(rec["GITHUB_TOKEN_VAL"], "caller-tok")
+        res, rec = self.wgh("api", "user", cwd=self.t, GH_TOKEN="caller-tok")
+        self.assertEqual(rec["GH_TOKEN_VAL"], "caller-tok")
+        # Non-github.com targets and `gh auth` never get a github.com token.
+        self.assert_passthrough(["pr", "list", "-R", "ghe.example.com/oss-org/project"])
+        self.assert_passthrough(["pr", "view", "https://acme.ghe.com/oss-org/project/pull/1"])
+        self.assert_passthrough(["search", "issues", "fix"], GH_HOST="acme.ghe.com")
+        self.assert_passthrough(["auth", "status"], FAKE_GH_RECORD_AUTH="1")
+        gitlab = self.repo("gitlab", "https://gitlab.com/oss-org/project.git")
+        self.assert_passthrough(["pr", "list"], cwd=gitlab)
+        # Two GitHub owners in one command: no single account is right.
+        self.assert_refused(["pr", "view", "https://github.com/oss-org/a/pull/1",
+                             "https://github.com/work-org/b/pull/2"], "more than one GitHub owner")
+
+    def test_default_without_token_fails_closed(self):
+        self.map_(default="ghost-user")  # not logged in to gh
+        for args, cwd in ((["search", "issues", "fix"], self.work), (["pr", "list"], self.oss),
+                          (["pr", "list", "-R", "oss-org/project"], self.work), (["api", "user"], self.t)):
+            self.assert_refused(args, "ghaccount.default maps to gh account ghost-user, but gh has no token",
+                                cwd=cwd)
+        # Explicit maps are unaffected by a broken default.
+        self.assert_token(["pr", "list"], "tok-work-user", cwd=self.work)
+        r = self.fill_env("oss-org/project.git")
+        self.assertEqual(r.returncode, 128, r.stdout)
+        self.assertIn("owner oss-org is unmapped and ghaccount.default names gh account ghost-user", r.stderr)
+        self.assertNotIn("tok-", r.stdout + r.stderr)
+        # A default that is not an account name, or a config git cannot read, fails closed too.
+        self.git("config", "--file", self.owned, "ghaccount.default", "-bad")
+        self.assert_refused(["search", "issues", "fix"], "ghaccount.default is not a gh account name")
+        self.git("config", "--file", self.owned, "ghaccount.default", "personal-user")
+        with self.gitconfig.open("a") as f:
+            f.write("[broken\n")
+        self.assert_refused(["search", "issues", "fix"], "cannot read ghaccount.default")
+
+    def test_unset_default_keeps_legacy_passthrough(self):
+        self.map_()
+        for args, cwd in ((["pr", "list", "-R", "oss-org/project"], self.work), (["pr", "list"], self.oss),
+                          (["search", "issues", "fix"], self.work), (["api", "user"], self.t),
+                          (["pr", "view", "https://github.com/oss-org/a/pull/1",
+                            "https://github.com/work-org/b/pull/2"], self.oss)):
+            self.assert_passthrough(args, cwd=cwd)
+        # Legacy: a mapped owner whose account is logged out passes through.
+        self.assert_passthrough(["pr", "list"], cwd=self.work, accounts="personal-user")
+        self.assert_token(["pr", "list"], "tok-work-user", cwd=self.work)
+        # An empty default is the same as unset.
+        self.git("config", "--file", self.owned, "ghaccount.default", "")
+        self.assert_passthrough(["search", "issues", "fix"])
+        got = dict(l.split("=", 1) for l in self.fill_env("oss-org/project.git").stdout.splitlines())
+        self.assertEqual(got["password"], "tok-work-user")  # gh's own helper, active account
+
 
 if __name__ == "__main__":
     unittest.main()

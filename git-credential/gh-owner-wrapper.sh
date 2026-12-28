@@ -11,6 +11,11 @@
 # set, always passes `gh auth ...` through unchanged, and passes through
 # cleanly on any unmapped owner, missing token, non-GitHub target, or parsing
 # doubt. Never prints tokens.
+#
+# Optional `ghaccount.default` (a reserved key): when set, unmapped github.com
+# owners and ownerless commands use that account instead of gh's active one,
+# and any github.com account that cannot be resolved (mapped or default) fails
+# closed with exit 4 instead of passing through to gh's active account.
 set -u
 
 # Fail-closed re-entry circuit breaker (zero child spawns).
@@ -363,6 +368,7 @@ host_arg=
 explicit_seen=0
 explicit_owner=
 explicit_conflict=0
+explicit_foreign=0
 skip_kind=
 
 record_explicit_owner() {
@@ -370,6 +376,7 @@ record_explicit_owner() {
   explicit_seen=1
   if [ -z "$cand" ]; then
     explicit_conflict=1
+    explicit_foreign=1
     return 0
   fi
   if [ -z "$explicit_owner" ]; then
@@ -522,6 +529,64 @@ if [ -n "$host_arg" ] && [ "$(lower "$host_arg")" != github.com ]; then
   exec_real_gh "$@"
 fi
 
+# refuse MESSAGE: fail closed with one stderr line (never a token), exit 4
+# (gh's "authentication required" status).
+refuse() {
+  printf 'gh-owner-wrapper: %s\n' "$1" >&2
+  exit 4
+}
+
+# Optional fallback account (`[ghaccount] default = <account>`), read only once
+# a github.com target needs an account. Exit 1 means unset; anything higher is
+# a config git cannot read, which could be hiding a default, so fail closed
+# rather than run as gh's active account. strict=1 means a default is set:
+# never fall back to gh's active account for a github.com target.
+default_account=
+strict=
+load_default() {
+  local rc=0
+  [ -z "$strict" ] || return 0
+  default_account=$(gcfg --get ghaccount.default) || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    refuse "cannot read ghaccount.default; fix: run git config --global --includes --get ghaccount.default to see the error"
+  fi
+  [ "$rc" -eq 0 ] || default_account=
+  strict=0
+  [ -z "$default_account" ] || strict=1
+}
+
+# run_as ACCOUNT KEY ARGS...: exec real gh with ACCOUNT's token. KEY is the
+# ghaccount.* key that chose it, for error messages. Strict mode fails closed
+# when the token cannot be resolved; legacy mode passes through unchanged.
+run_as() {
+  local acct=$1 key=$2 token token_rc=0
+  shift 2
+  load_default
+  if ! valid_account "$acct"; then
+    [ "$strict" = 1 ] || exec_real_gh "$@"
+    refuse "$key is not a gh account name; fix: git config --global $key <account>"
+  fi
+  token=$(GROUNDWORK_GH_WRAPPER_SEEN=1 GH_PROMPT_DISABLED=1 "$real_gh" auth token --hostname github.com --user "$acct" </dev/null 2>/dev/null) || token_rc=$?
+  if [ "$token_rc" -eq 127 ]; then
+    exit 127
+  fi
+  case "$token_rc:$token" in
+    0:|0:*[[:space:]]*|[!0]*)
+      [ "$strict" = 1 ] || exec_real_gh "$@"
+      refuse "$key maps to gh account $acct, but gh has no token for it; fix: gh auth login -h github.com (sign in as $acct)"
+      ;;
+  esac
+  GH_TOKEN="$token" exec_real_gh "$@"
+}
+
+# use_default ARGS...: unmapped owner or ownerless command. Runs as
+# ghaccount.default when set, else passes through (legacy behavior).
+use_default() {
+  load_default
+  [ "$strict" = 1 ] || exec_real_gh "$@"
+  run_as "$default_account" ghaccount.default "$@"
+}
+
 # Extract explicit target owners from command-specific positional arguments.
 if [ "$first_cmd" = api ] && [ -n "$second_pos" ]; then
   ep=$second_pos
@@ -595,35 +660,49 @@ if [ "$repo_seen" = 1 ]; then
 elif [ -n "${GH_REPO:-}" ]; then
   owner=$(owner_from_repo_arg "$GH_REPO") || exec_real_gh "$@"
 elif [ "$explicit_seen" = 1 ]; then
-  [ "$explicit_conflict" = 0 ] && [ -n "$explicit_owner" ] || exec_real_gh "$@"
+  # A non-github.com target is never given a github.com token.
+  [ "$explicit_foreign" = 0 ] && [ -n "$explicit_owner" ] || exec_real_gh "$@"
+  if [ "$explicit_conflict" = 1 ]; then
+    load_default
+    [ "$strict" = 1 ] || exec_real_gh "$@"
+    refuse "explicit targets name more than one GitHub owner; fix: run one command per owner, or pass -R OWNER/REPO"
+  fi
   owner=$explicit_owner
 else
   # Global / authenticated-user commands never fall back to cwd origin.
   case "$first_cmd" in
-    search|gist|status|org|project|ssh-key|gpg-key) exec_real_gh "$@" ;;
+    search|gist|status|org|project|ssh-key|gpg-key) use_default "$@" ;;
   esac
   if [ "$first_cmd" = repo ]; then
     case "$second_pos" in
-      list|ls|create|new|gitignore|license) exec_real_gh "$@" ;;
+      list|ls|create|new|gitignore|license) use_default "$@" ;;
     esac
   fi
-  origin_url=$(git remote get-url origin 2>/dev/null) || exec_real_gh "$@"
+  # No origin (or not in a repository): ownerless. A non-github.com origin is
+  # another host's business: pass through.
+  origin_url=$(git remote get-url origin 2>/dev/null) || use_default "$@"
   owner=$(owner_from_url "$origin_url") || exec_real_gh "$@"
 fi
 
 valid_owner "$owner" || exec_real_gh "$@"
 
-account=$(gcfg --get "ghaccount.$owner") || exec_real_gh "$@"
-valid_account "$account" || exec_real_gh "$@"
-
-token_rc=0
-token=$(GROUNDWORK_GH_WRAPPER_SEEN=1 GH_PROMPT_DISABLED=1 "$real_gh" auth token --hostname github.com --user "$account" </dev/null 2>/dev/null) || token_rc=$?
-if [ "$token_rc" -eq 127 ]; then
-  exit 127
-fi
-[ "$token_rc" -eq 0 ] || exec_real_gh "$@"
-case "$token" in
-  ''|*[[:space:]]*) exec_real_gh "$@" ;;
+# A git config key must start with a letter, so an owner such as `1password`
+# can never be mapped: treat it as unmapped without asking git.
+case "$owner" in
+  [A-Za-z]*) ;;
+  *) use_default "$@" ;;
 esac
 
-GH_TOKEN="$token" exec_real_gh "$@"
+# Exit 1 means unmapped; anything higher is a config error (fail closed in
+# strict mode). A mapped owner never falls back to ghaccount.default.
+map_rc=0
+account=$(gcfg --get "ghaccount.$owner") || map_rc=$?
+if [ "$map_rc" -eq 1 ]; then
+  use_default "$@"
+elif [ "$map_rc" -ne 0 ]; then
+  load_default
+  [ "$strict" = 1 ] || exec_real_gh "$@"
+  refuse "cannot read ghaccount.$owner; fix: run git config --global --includes --get ghaccount.$owner to see the error"
+fi
+
+run_as "$account" "ghaccount.$owner" "$@"
