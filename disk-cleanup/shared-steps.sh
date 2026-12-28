@@ -462,3 +462,300 @@ dc_act_trash() {
     return 1
   fi
 }
+
+# ---- T3 scratch ----------------------------------------------------------------
+
+# Lists top-level entries under ~/.t3/scratch NUL-separated into dc_output.
+# Never follows symlinks.
+dc_t3_scratch_list() {
+  dc_query "list T3 scratch" find -P "$dc_t3_scratch_real" -mindepth 1 -maxdepth 1 ! -name .DS_Store -print0
+}
+
+# Returns 0 when an entry holds a Git checkout/worktree that is dirty, has stashes,
+# has unpushed local commits, or cannot be verified (fail closed). Returns 1 when
+# no Git checkout is present or every Git checkout inside is clean and pushed.
+dc_t3_scratch_git_unsafe() { # item
+  local git_list="$dc_work/t3-git.$$" status=0 unsafe=0 git_path repo_dir git_status stash_list ahead unpushed
+  [[ ! -L "$1" && -d "$1" ]] || return 1
+  : >"$git_list"
+  find -P "$1" -iname .git -print0 >"$git_list" 2>/dev/null || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    rm -f -- "$git_list"
+    return 0
+  fi
+  if [[ ! -s "$git_list" ]]; then
+    rm -f -- "$git_list"
+    return 1
+  fi
+  if ! command -v git >/dev/null 2>&1; then
+    rm -f -- "$git_list"
+    return 0
+  fi
+  while IFS= read -r -d '' git_path; do
+    if [[ -L "$git_path" ]]; then
+      unsafe=1
+      break
+    fi
+    repo_dir="${git_path%/*}"
+    if [[ -z "$repo_dir" || -L "$repo_dir" || ! -d "$repo_dir" ]]; then
+      unsafe=1
+      break
+    fi
+    git_status="$(git --no-optional-locks -C "$repo_dir" status --porcelain 2>/dev/null)" || {
+      unsafe=1
+      break
+    }
+    if [[ -n "$git_status" ]]; then
+      unsafe=1
+      break
+    fi
+    stash_list="$(git --no-optional-locks -C "$repo_dir" stash list 2>/dev/null)" || {
+      unsafe=1
+      break
+    }
+    if [[ -n "$stash_list" ]]; then
+      unsafe=1
+      break
+    fi
+    if git --no-optional-locks -C "$repo_dir" rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
+      ahead="$(git --no-optional-locks -C "$repo_dir" rev-list --count '@{u}..HEAD' 2>/dev/null)" || {
+        unsafe=1
+        break
+      }
+      if [[ ! "$ahead" =~ ^[0-9]+$ || "$ahead" -ne 0 ]]; then
+        unsafe=1
+        break
+      fi
+    fi
+    unpushed="$(git --no-optional-locks -C "$repo_dir" rev-list --count --all --not --remotes 2>/dev/null)" || {
+      unsafe=1
+      break
+    }
+    if [[ ! "$unpushed" =~ ^[0-9]+$ || "$unpushed" -ne 0 ]]; then
+      unsafe=1
+      break
+    fi
+  done <"$git_list"
+  rm -f -- "$git_list"
+  [[ "$unsafe" -eq 1 ]]
+}
+
+# Returns 0 when a live process has an open file or cwd inside item (or lsof fails
+# unexpectedly). Returns 1 when lsof is not installed or reports no open handles.
+dc_t3_scratch_in_use() { # item
+  local lsof_out="" status=0
+  command -v lsof >/dev/null 2>&1 || return 1
+  if [[ ! -L "$1" && -d "$1" ]]; then
+    lsof_out="$(lsof -nP +D "$1" 2>/dev/null)" || status=$?
+  else
+    lsof_out="$(lsof -nP -- "$1" 2>/dev/null)" || status=$?
+  fi
+  [[ -z "$lsof_out" ]] || return 0
+  [[ "$status" -eq 0 || "$status" -eq 1 ]] || return 0
+  return 1
+}
+
+# Returns 0 when item is eligible to prune; otherwise prints a short reason and
+# returns 1 so the entry stays untouched. Never follows symlinks.
+dc_t3_scratch_entry_reason() { # item
+  local cutoff_mins=$((DC_T3_SCRATCH_MAX_AGE_DAYS * 1440)) recent="" status=0
+  if [[ -L "$1" ]]; then
+    echo "symlink"
+    return 1
+  fi
+  recent="$(find -P "$1" -mmin "-$cutoff_mins" -print 2>/dev/null)" || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    echo "unreadable"
+    return 1
+  fi
+  if [[ -n "$recent" ]]; then
+    echo "recent"
+    return 1
+  fi
+  if dc_t3_scratch_git_unsafe "$1"; then
+    echo "git"
+    return 1
+  fi
+  if dc_t3_scratch_in_use "$1"; then
+    echo "in-use"
+    return 1
+  fi
+  return 0
+}
+
+# Splits NUL-separated top-level entries into eligible (NUL-separated) and kept
+# (name<TAB>reason lines).
+dc_t3_scratch_classify() { # list eligible-file kept-file
+  local entry reason
+  while IFS= read -r -d '' entry; do
+    if reason="$(dc_t3_scratch_entry_reason "$entry")"; then
+      printf '%s\0' "$entry" >>"$2"
+    else
+      printf '%s\t%s\n' "${entry##*/}" "$reason" >>"$3"
+    fi
+  done <"$1"
+}
+
+dc_t3_scratch_measure_eligible() { # NUL-separated eligible-file
+  local raw="$dc_work/t3-scratch-du.$$" status=0
+  : >"$raw"
+  xargs -0 du -xsk -- <"$1" >"$raw" || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    rm -f -- "$raw"
+    return "$status"
+  fi
+  LC_ALL=C awk -F '\t' '$1 ~ /^[0-9]+$/ { sum += $1 } END { printf "%.0f\n", sum + 0 }' "$raw"
+  rm -f -- "$raw"
+}
+
+dc_plan_t3_scratch() {
+  local home_real="" status=0 count eligible_count kept_count kept_note="" kib="" scratch_disp
+  dc_t3_scratch_dir="$HOME/.t3/scratch"
+  scratch_disp="$(dc_home_display "$dc_t3_scratch_dir")"
+  if [[ -L "$HOME/.t3" ]]; then
+    DC_PLAN_TEXT="$(dc_home_display "$HOME/.t3") is a symlink"
+    return 0
+  fi
+  if [[ -L "$dc_t3_scratch_dir" ]]; then
+    DC_PLAN_TEXT="$scratch_disp is a symlink"
+    return 0
+  fi
+  if [[ ! -d "$dc_t3_scratch_dir" ]]; then
+    DC_PLAN_STATE="nothing"
+    DC_PLAN_TEXT="no T3 scratch folder here"
+    return 0
+  fi
+  if ! dc_canonicalize "$HOME"; then
+    DC_PLAN_TEXT="the home folder could not be resolved safely"
+    return 0
+  fi
+  home_real="$dc_canonical"
+  if ! dc_canonicalize "$dc_t3_scratch_dir"; then
+    DC_PLAN_TEXT="$scratch_disp could not be resolved safely"
+    return 0
+  fi
+  dc_t3_scratch_real="$dc_canonical"
+  if [[ "$dc_t3_scratch_real" != "$home_real/.t3/scratch" ]]; then
+    DC_PLAN_TEXT="$scratch_disp resolved outside the home folder"
+    return 0
+  fi
+  dc_t3_scratch_list || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    DC_PLAN_TEXT="$scratch_disp could not be read"
+    return 0
+  fi
+  count="$(LC_ALL=C tr -cd '\0' <"$dc_output" | wc -c | tr -d ' ')"
+  if [[ "$count" -eq 0 ]]; then
+    DC_PLAN_STATE="nothing"
+    DC_PLAN_TEXT="the T3 scratch folder is empty"
+    return 0
+  fi
+  dc_t3_scratch_list_file="$dc_output"
+  dc_t3_scratch_eligible_file="$dc_work/t3-scratch-eligible"
+  dc_t3_scratch_kept_file="$dc_work/t3-scratch-kept"
+  : >"$dc_t3_scratch_eligible_file"
+  : >"$dc_t3_scratch_kept_file"
+  dc_temp
+  status=0
+  dc_bounded "inspect T3 scratch" "$DC_OBSERVE_DEADLINE_SECONDS" "$dc_tempfile" \
+    dc_t3_scratch_classify "$dc_t3_scratch_list_file" "$dc_t3_scratch_eligible_file" "$dc_t3_scratch_kept_file" || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    DC_PLAN_TEXT="its entries could not be checked in time"
+    return 0
+  fi
+  eligible_count="$(LC_ALL=C tr -cd '\0' <"$dc_t3_scratch_eligible_file" | wc -c | tr -d ' ')"
+  kept_count="$(awk 'END { print NR + 0 }' "$dc_t3_scratch_kept_file")"
+  if [[ "$eligible_count" -eq 0 ]]; then
+    DC_PLAN_STATE="nothing"
+    DC_PLAN_TEXT="all $count entry(s) are recent, active, symlinked, or hold dirty/unpushed Git work"
+    return 0
+  fi
+  dc_temp
+  status=0
+  dc_bounded "measure T3 scratch" "$DC_OBSERVE_DEADLINE_SECONDS" "$dc_tempfile" \
+    dc_t3_scratch_measure_eligible "$dc_t3_scratch_eligible_file" || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    DC_PLAN_TEXT="the size of stale scratch entries could not be measured"
+    return 0
+  fi
+  kib="$(head -n 1 "$dc_tempfile")"
+  if [[ ! "$kib" =~ ^[0-9]+$ ]]; then
+    DC_PLAN_TEXT="the size of stale scratch entries could not be measured"
+    return 0
+  fi
+  dc_t3_scratch_kib="$kib"
+  dc_t3_scratch_eligible_count="$eligible_count"
+  DC_PLAN_KEY="$(LC_ALL=C tr '\0' '\n' <"$dc_t3_scratch_eligible_file" | LC_ALL=C sort | cksum) $dc_t3_scratch_kib"
+  DC_PLAN_STATE="ready"
+  [[ "$kept_count" -eq 0 ]] || kept_note=" $kept_count entry(s) that are recent, active, symlinked, or hold dirty/unpushed Git work stay."
+  DC_PLAN_TEXT="$eligible_count of $count entry(s) older than ${DC_T3_SCRATCH_MAX_AGE_DAYS}d, $(dc_format_kib "$dc_t3_scratch_kib") reclaimable.$kept_note"
+  DC_PLAN_COMMAND="prune $eligible_count stale entry(s) under ~/.t3/scratch older than ${DC_T3_SCRATCH_MAX_AGE_DAYS}d"
+  DC_PLAN_BY_HAND="review and remove stale entries under ~/.t3/scratch"
+  DC_PLAN_QUESTION="Remove $eligible_count stale entry(s) older than ${DC_T3_SCRATCH_MAX_AGE_DAYS}d under ~/.t3/scratch, up to $(dc_format_kib "$dc_t3_scratch_kib")?$kept_note"
+}
+
+# Runs in its own process group under one deadline. Works from inside the verified
+# ~/.t3/scratch folder and re-checks every safety invariant immediately before
+# removing each top-level entry.
+dc_t3_scratch_worker() { # eligible-file kept-file removed-file failed-file
+  local entry name reason
+  if [[ -L "$HOME/.t3" || -L "$dc_t3_scratch_dir" ]] \
+    || ! cd -P -- "$dc_t3_scratch_dir" 2>/dev/null \
+    || [[ "$(pwd -P)" != "$dc_t3_scratch_real" ]]; then
+    echo "    ~/.t3/scratch changed after it was checked, so nothing was removed."
+    return 3
+  fi
+  while IFS= read -r -d '' entry; do
+    name="${entry##*/}"
+    [[ -n "$name" && "$name" != "." && "$name" != ".." && "$entry" == "$dc_t3_scratch_real/$name" ]] || continue
+    [[ -e "./$name" || -L "./$name" ]] || continue
+    if ! reason="$(dc_t3_scratch_entry_reason "./$name")"; then
+      printf '%s\t%s\n' "$name" "$reason" >>"$2"
+      continue
+    fi
+    if rm -rf -- "./$name"; then
+      printf '%s\n' "$name" >>"$3"
+    else
+      printf '%s\n' "$name" >>"$4"
+    fi
+  done <"$1"
+}
+
+dc_act_t3_scratch() {
+  local before_kib=0 after_kib=0 before_status=0 after_status=0 status=0
+  local kept="$dc_work/t3-scratch-act-kept" removed="$dc_work/t3-scratch-act-removed" failed="$dc_work/t3-scratch-act-failed"
+  local kept_count=0 removed_count=0 failed_count=0 name reason
+  : >"$kept"
+  : >"$removed"
+  : >"$failed"
+  dc_measure_kib "$dc_t3_scratch_real" || before_status=$?
+  [[ "$before_status" -ne 0 ]] || before_kib="$dc_kib"
+  printf '    Pruning stale entries under ~/.t3/scratch older than %sd.\n' "$DC_T3_SCRATCH_MAX_AGE_DAYS"
+  dc_output=""
+  dc_bounded "prune T3 scratch" "$DC_STEP_DEADLINE_SECONDS" - \
+    dc_t3_scratch_worker "$dc_t3_scratch_eligible_file" "$kept" "$removed" "$failed" || status=$?
+  [[ "$status" -eq 0 ]] || return "$status"
+  removed_count="$(awk 'END { print NR + 0 }' "$removed")"
+  kept_count="$(awk 'END { print NR + 0 }' "$kept")"
+  failed_count="$(awk 'END { print NR + 0 }' "$failed")"
+  dc_measure_kib "$dc_t3_scratch_real" || after_status=$?
+  [[ "$after_status" -ne 0 ]] || after_kib="$dc_kib"
+  dc_output=""
+  if [[ "$removed_count" -eq 0 && "$failed_count" -eq 0 ]]; then
+    DC_ACT_STATUS="nothing"
+    DC_ACT_TEXT="nothing eligible to clear ($kept_count entry(s) changed since the check and stayed)."
+  elif [[ "$before_status" -eq 0 && "$after_status" -eq 0 && "$after_kib" -le "$before_kib" ]]; then
+    DC_ACT_TEXT="Removed $removed_count entry(s), freed $(dc_format_kib "$((before_kib - after_kib))")."
+  else
+    DC_ACT_TEXT="Removed $removed_count entry(s)."
+  fi
+  if [[ "$kept_count" -gt 0 ]]; then
+    while IFS=$'\t' read -r name reason; do
+      printf '    Kept: %s (%s)\n' "$(printf '%s' "$name" | dc_clean_text)" "$reason"
+    done <"$kept"
+  fi
+  if [[ "$failed_count" -gt 0 ]]; then
+    printf '    %s entry(s) could not be removed.\n' "$failed_count"
+    return 1
+  fi
+}

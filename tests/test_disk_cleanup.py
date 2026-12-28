@@ -2376,6 +2376,320 @@ class LockTest(Fixture):
         self.assertNotIn("lock acquire", self.commands())
 
 
+class T3ScratchAndAgentReportTest(Fixture):
+    T3_STEPS = """\
+dc_adapter_steps() {
+  dc_step auto any t3-scratch "T3 scratch"
+}
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.steps.write_text(self.T3_STEPS)
+
+    def age_tree(self, path, days):
+        stamp = time.time() - (days * 86400)
+        if path.is_symlink():
+            os.utime(path, (stamp, stamp), follow_symlinks=False)
+            return
+        if path.is_dir():
+            for root, dirs, files in os.walk(path, topdown=False, followlinks=False):
+                for name in files:
+                    p = Path(root) / name
+                    os.utime(p, (stamp, stamp), follow_symlinks=False)
+                for name in dirs:
+                    p = Path(root) / name
+                    os.utime(p, (stamp, stamp), follow_symlinks=False)
+                os.utime(root, (stamp, stamp), follow_symlinks=False)
+        else:
+            os.utime(path, (stamp, stamp), follow_symlinks=False)
+
+    def link_git(self):
+        real_git = shutil.which("git", path="/usr/bin:/usr/local/bin:/opt/homebrew/bin:/bin")
+        self.assertIsNotNone(real_git, "git is required for git-safety tests")
+        (self.bin / "git").symlink_to(real_git)
+        return real_git
+
+    def run_git(self, *args, cwd):
+        env = {
+            "HOME": str(self.home),
+            "PATH": str(self.bin),
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        return subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_missing_or_empty_t3_scratch_reports_nothing(self):
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("T3 scratch: nothing to clear (no T3 scratch folder here).", result.stdout)
+
+        scratch = self.home / ".t3/scratch"
+        scratch.mkdir(parents=True)
+        (scratch / ".DS_Store").write_text("finder")
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("T3 scratch: nothing to clear (the T3 scratch folder is empty).", result.stdout)
+
+    def test_stale_scratch_pruned_and_recent_preserved(self):
+        scratch = self.home / ".t3/scratch"
+        stale_dir = scratch / "stale-session"
+        recent_dir = scratch / "active-session"
+        stale_file = scratch / "stale.log"
+        self.fill(stale_dir / "nested/blob.bin", 32)
+        self.fill(recent_dir / "old.txt", 8)
+        self.fill(recent_dir / "nested/fresh.txt", 8)
+        self.fill(stale_file, 16)
+
+        self.age_tree(stale_dir, 10)
+        self.age_tree(stale_file, 10)
+        self.age_tree(recent_dir, 10)
+        # Only one deeply nested file is recent: the whole top-level entry must stay.
+        now = time.time() - 3600
+        os.utime(recent_dir / "nested/fresh.txt", (now, now))
+
+        dry = self.run_steps("--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("2 of 3 entry(s) older than 7d", dry.stdout)
+        self.assertTrue(stale_dir.exists())
+        self.assertTrue(stale_file.exists())
+        self.assertTrue(recent_dir.exists())
+
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("T3 scratch: cleared. Removed 2 entry(s)", result.stdout)
+        self.assertFalse(stale_dir.exists())
+        self.assertFalse(stale_file.exists())
+        self.assertTrue((recent_dir / "nested/fresh.txt").exists())
+
+    def test_retention_window_override_respected_and_validated(self):
+        scratch = self.home / ".t3/scratch"
+        entry = scratch / "four-days-old"
+        self.fill(entry / "data.txt", 16)
+        self.age_tree(entry, 4)
+
+        default_run = self.run_steps()
+        self.assertEqual(default_run.returncode, 0, default_run.stderr)
+        self.assertIn("nothing to clear", default_run.stdout)
+        self.assertTrue(entry.exists())
+
+        for bad in ("0", "-1", "abc", "9999"):
+            bad_run = self.run_steps(env={"GROUNDWORK_T3_SCRATCH_MAX_AGE_DAYS": bad})
+            self.assertEqual(bad_run.returncode, 64, bad)
+            self.assertTrue(entry.exists())
+
+        short_run = self.run_steps(env={"GROUNDWORK_T3_SCRATCH_MAX_AGE_DAYS": "3"})
+        self.assertEqual(short_run.returncode, 0, short_run.stderr)
+        self.assertIn("T3 scratch: cleared. Removed 1 entry(s)", short_run.stdout)
+        self.assertFalse(entry.exists())
+
+    def test_git_checkouts_dirty_ahead_stashed_or_local_preserved_clean_pushed_pruned(self):
+        self.link_git()
+        scratch = self.home / ".t3/scratch"
+        scratch.mkdir(parents=True)
+        remote = self.root / "remote.git"
+        self.run_git("init", "--bare", str(remote), cwd=self.root)
+
+        seed = self.root / "seed"
+        self.run_git("clone", str(remote), str(seed), cwd=self.root)
+        (seed / "README.md").write_text("hello\n")
+        self.run_git("add", "README.md", cwd=seed)
+        self.run_git("commit", "-m", "init", cwd=seed)
+        self.run_git("push", "origin", "HEAD", cwd=seed)
+
+        # 1. Clean and pushed -> eligible to prune.
+        clean_repo = scratch / "clean-pushed"
+        self.run_git("clone", str(remote), str(clean_repo), cwd=scratch)
+
+        # 2. Dirty working tree -> must be preserved.
+        dirty_repo = scratch / "dirty-tree"
+        self.run_git("clone", str(remote), str(dirty_repo), cwd=scratch)
+        (dirty_repo / "untracked.txt").write_text("wip\n")
+
+        # 3. Ahead of upstream (unpushed commit) -> must be preserved.
+        ahead_repo = scratch / "ahead-commit"
+        self.run_git("clone", str(remote), str(ahead_repo), cwd=scratch)
+        (ahead_repo / "README.md").write_text("changed\n")
+        self.run_git("commit", "-am", "local unpushed", cwd=ahead_repo)
+
+        # 4. Local-only repo with no remote -> must be preserved.
+        local_repo = scratch / "no-remote"
+        local_repo.mkdir()
+        self.run_git("init", cwd=local_repo)
+        (local_repo / "notes.txt").write_text("local only\n")
+        self.run_git("add", "notes.txt", cwd=local_repo)
+        self.run_git("commit", "-m", "local init", cwd=local_repo)
+
+        # 5. Clean working tree with stashed work -> must be preserved.
+        stash_repo = scratch / "stashed-work"
+        self.run_git("clone", str(remote), str(stash_repo), cwd=scratch)
+        (stash_repo / "README.md").write_text("stashed\n")
+        self.run_git("stash", "push", "-m", "wip", cwd=stash_repo)
+
+        for repo in (clean_repo, dirty_repo, ahead_repo, local_repo, stash_repo):
+            self.age_tree(repo, 10)
+
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("T3 scratch: cleared. Removed 1 entry(s)", result.stdout)
+        self.assertFalse(clean_repo.exists())
+        self.assertTrue(dirty_repo.exists())
+        self.assertTrue(ahead_repo.exists())
+        self.assertTrue(local_repo.exists())
+        self.assertTrue(stash_repo.exists())
+
+    def test_git_checkout_fails_closed_when_git_unavailable(self):
+        scratch = self.home / ".t3/scratch"
+        repo = scratch / "has-git-dir"
+        (repo / ".git").mkdir(parents=True)
+        self.fill(repo / "file.txt", 8)
+        self.age_tree(repo, 10)
+        # git is not in self.bin by default.
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("nothing to clear", result.stdout)
+        self.assertTrue(repo.exists())
+
+    def test_live_process_open_handle_preserved_via_lsof(self):
+        scratch = self.home / ".t3/scratch"
+        busy = scratch / "in-use-dir"
+        idle = scratch / "idle-dir"
+        self.fill(busy / "a.txt", 16)
+        self.fill(idle / "b.txt", 16)
+        self.age_tree(busy, 10)
+        self.age_tree(idle, 10)
+
+        self.write_tool("lsof", textwrap.dedent("""\
+            #!/bin/bash
+            for arg in "$@"; do
+              case "$arg" in
+                *in-use-dir*)
+                  printf 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\\n'
+                  printf 'bash 4242 user cwd DIR 1,1 64 1 %s\\n' "$arg"
+                  exit 0
+                  ;;
+              esac
+            done
+            exit 1
+            """))
+
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("T3 scratch: cleared. Removed 1 entry(s)", result.stdout)
+        self.assertTrue(busy.exists())
+        self.assertFalse(idle.exists())
+
+        # Unexpected lsof error fails closed and keeps entries.
+        self.fill(idle / "c.txt", 16)
+        self.age_tree(idle, 10)
+        self.write_tool("lsof", "#!/bin/bash\nexit 2\n")
+        err_run = self.run_steps()
+        self.assertEqual(err_run.returncode, 0, err_run.stderr)
+        self.assertIn("nothing to clear", err_run.stdout)
+        self.assertTrue(idle.exists())
+
+    def test_symlink_traversal_blocked_outside_t3_scratch(self):
+        outside = self.home / "outside-important"
+        self.fill(outside / "secret.txt", 16)
+        self.age_tree(outside, 10)
+
+        scratch = self.home / ".t3/scratch"
+        scratch.mkdir(parents=True)
+        top_link = scratch / "link-out"
+        top_link.symlink_to(outside)
+
+        stale_with_inner_link = scratch / "stale-with-link"
+        self.fill(stale_with_inner_link / "local.txt", 16)
+        (stale_with_inner_link / "escape").symlink_to(outside)
+        self.age_tree(stale_with_inner_link, 10)
+
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Top-level symlink stays untouched; stale dir with internal symlink is removed
+        # without ever touching the external target.
+        self.assertTrue(top_link.is_symlink())
+        self.assertFalse(stale_with_inner_link.exists())
+        self.assertTrue((outside / "secret.txt").exists())
+
+        # Symlinked ~/.t3/scratch itself is refused.
+        shutil.rmtree(scratch)
+        scratch.symlink_to(outside)
+        refused_scratch = self.run_steps()
+        self.assertEqual(refused_scratch.returncode, 0, refused_scratch.stderr)
+        self.assertIn("not available (~/.t3/scratch is a symlink)", refused_scratch.stdout)
+        self.assertTrue((outside / "secret.txt").exists())
+
+        # Symlinked ~/.t3 itself is refused.
+        shutil.rmtree(self.home / ".t3")
+        (self.home / ".t3").symlink_to(outside)
+        refused_t3 = self.run_steps()
+        self.assertEqual(refused_t3.returncode, 0, refused_t3.stderr)
+        self.assertIn("not available (~/.t3 is a symlink)", refused_t3.stdout)
+        self.assertTrue((outside / "secret.txt").exists())
+
+    def test_t3_scratch_works_as_ask_step_and_rechecks_before_act(self):
+        self.steps.write_text('dc_adapter_steps() { dc_step ask any t3-scratch "T3 scratch"; }\n')
+        scratch = self.home / ".t3/scratch"
+        entry = scratch / "stale-ask"
+        self.fill(entry / "a.txt", 16)
+        self.age_tree(entry, 10)
+
+        # Touch the entry right before answering y: re-check detects change and skips.
+        code, output = self.run_pty(
+            answers=[b"y\n"],
+            before_answer={0: lambda: (entry / "new.txt").write_text("just arrived\n")},
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("skipped because it changed after the question", output)
+        self.assertTrue(entry.exists())
+
+        # Age again and confirm cleanly.
+        self.age_tree(entry, 10)
+        code, output = self.run_pty(answers=[b"y\n"])
+        self.assertEqual(code, 0, output)
+        self.assertIn("T3 scratch: cleared. Removed 1 entry(s)", output)
+        self.assertFalse(entry.exists())
+
+    def test_agent_footprint_report_is_read_only_and_preserves_worktrees_and_transcripts(self):
+        # Absent by default -> zero noise in report.
+        empty_report = self.run_steps("--report-only")
+        self.assertEqual(empty_report.returncode, 0, empty_report.stderr)
+        self.assertNotIn("T3 worktrees:", empty_report.stdout)
+        self.assertNotIn("T3 scratch:", empty_report.stdout)
+        self.assertNotIn("Claude project sessions:", empty_report.stdout)
+
+        wt_file = self.home / ".t3/worktrees/lane-1/app.txt"
+        scratch_file = self.home / ".t3/scratch/recent/tmp.txt"
+        claude_file = self.home / ".claude/projects/demo/session.jsonl"
+        self.fill(wt_file, 24)
+        self.fill(scratch_file, 16)
+        self.fill(claude_file, 32)
+
+        report = self.run_steps("--report-only")
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertIn("T3 worktrees:", report.stdout)
+        self.assertIn("at ~/.t3/worktrees.", report.stdout)
+        self.assertIn("T3 scratch:", report.stdout)
+        self.assertIn("at ~/.t3/scratch.", report.stdout)
+        self.assertIn("Claude project sessions:", report.stdout)
+        self.assertIn("at ~/.claude/projects.", report.stdout)
+        self.assertTrue(wt_file.exists())
+        self.assertTrue(scratch_file.exists())
+        self.assertTrue(claude_file.exists())
+        # ~/.t3/worktrees and ~/.t3/state/db remain protected by never-touch.
+        self.assertEqual(self.run_script("check-path", "~/.t3/worktrees").returncode, 1)
+        self.assertEqual(self.run_script("check-path", "~/.t3/state/db").returncode, 1)
+
+
 class DocsTest(unittest.TestCase):
     def test_contract_states_the_thresholds_the_policy_uses(self):
         policy = (DIR / "policy.env").read_text()
@@ -2386,6 +2700,8 @@ class DocsTest(unittest.TestCase):
         self.assertIn("3 GiB", doc)
         self.assertIn("DC_DOCKER_BUILD_CACHE_AGE=168h", policy)
         self.assertIn("168 hours", doc)
+        self.assertIn("DC_T3_SCRATCH_MAX_AGE_DAYS=7", policy)
+        self.assertIn("7 days", doc)
         self.assertIn("DC_CACHE_BREAKDOWN_MIB=5120", policy)
         self.assertIn("5 GiB", doc)
         self.assertIn("DC_SCAN_JOBS=8", policy)

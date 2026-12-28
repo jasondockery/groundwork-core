@@ -5,7 +5,7 @@ Reference helper for the contract in [docs/disk-cleanup.md](../docs/disk-cleanup
 | File | Role |
 |---|---|
 | `disk-cleanup.sh` | The runner: levels, questions, dry run, report, deadlines, and the never-touch checks. |
-| `shared-steps.sh` | Steps any environment can use: `docker-build-cache`, `docker-images`, `npm-cache`, `trash`. |
+| `shared-steps.sh` | Steps any environment can use: `docker-build-cache`, `docker-images`, `npm-cache`, `t3-scratch`, `trash`. |
 | `never-touch.tsv` | The paths cleanup refuses. |
 | `policy.env` | Thresholds and deadlines, each with its reason. |
 | `test-lanes.tsv` | How a running test process is recognized. `test-lane-vectors.tsv` holds the shared vectors. |
@@ -45,6 +45,8 @@ dc_act_yay_cache() { dc_mutate "yay cache" yay -Sc --aur --noconfirm; }
 - `dc_query LABEL COMMAND...` runs a bounded read-only query, leaves its stdout in the file named by `dc_output`, and returns its status.
 - `dc_sudo_active` returns 0 when `sudo -n` works right now. A step that needs it checks this in its plan, and without it stays not available and says what to run by hand.
 - The levels and lanes of the shared steps are fixed. `trash` and `docker-images` must be `ask`, and `docker-build-cache`, `docker-images`, and `npm-cache` must be `tool`.
+- `t3-scratch` prunes top-level entries under `~/.t3/scratch` only when every file inside the entry is older than `DC_T3_SCRATCH_MAX_AGE_DAYS` (default `7`, override `GROUNDWORK_T3_SCRATCH_MAX_AGE_DAYS`), no `.git` checkout inside it is dirty, stashed, or has unpushed local commits, no live process has an open file or `cwd` inside it (when `lsof` is installed), and the entry is not a symlink (symlinks are never followed outside `~/.t3/scratch`). It works as either `auto` or `ask`.
+- The disk report automatically includes read-only footprint lines for `~/.t3/worktrees`, `~/.t3/scratch`, and `~/.claude/projects` whenever those directories exist; cleanup never deletes worktrees or conversation transcripts.
 
 Optional functions:
 
