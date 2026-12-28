@@ -27,7 +27,8 @@ owns the repository, wherever the clone lives.
 |---|---|
 | github.com (any case, with or without `:443`), owner mapped, gh has a token for the account | `username=<account>`, `password=<token>` |
 | github.com, owner mapped, no token (logged out, gh missing), or git cannot read the config | `quit=1`: git stops with "credential helper ... told us to quit", and one stderr line names the owner, the account and the fix |
-| github.com, owner not mapped, or not mappable | nothing; gh's helper answers with the active account |
+| github.com, owner not mapped (or starts with a digit), `ghaccount.default` set | the default account's token, failing closed with `quit=1` exactly like a mapped owner |
+| github.com, owner not mapped, or not mappable, no `ghaccount.default` | nothing; gh's helper answers with the active account |
 | another host, or an empty or missing `path=` | nothing |
 
 A mapped owner fails closed on purpose: falling through would fetch or push as
@@ -127,7 +128,44 @@ Then rerun setup; it finds the include and has nothing more to do.
 `ghaccount.<owner>` is a git config key, so the owner must start with a letter
 and hold only letters, digits and hyphens; git compares it without regard to
 case, as GitHub does. Setup rejects other owners, and an owner that starts with
-a digit falls through to gh's active account.
+a digit falls through to gh's active account (or to `ghaccount.default`).
+
+## Default account for unmapped owners
+
+`ghaccount.default` is a reserved key, off unless set. On a machine where
+gh's active account may be an employer account, set it to the account that
+should read public and third-party repositories and run ownerless commands:
+
+```sh
+core/git-credential/setup-github-https.sh \
+  --map personal-user=personal-user --map work-org=work-user \
+  --map default=personal-user
+```
+
+or `git config --global ghaccount.default personal-user`. With it set:
+
+- an explicit `ghaccount.<owner>` still wins and never falls back to the
+  default, even when its own token is missing;
+- an unmapped github.com owner (`oss-org/project`, or a leading-digit owner
+  that cannot be mapped) uses the default account, in both the credential
+  helper and the `gh` wrapper;
+- ownerless `gh` commands (`gh search ...`, `gh status`, bare `gh repo list`,
+  or `gh api user` outside any repository) use the default account, unless
+  the caller already set `GH_TOKEN` or `GITHUB_TOKEN`;
+- the wrapper never falls back to gh's active account for a github.com
+  target: a mapped or default account with no token, an account value that is
+  not an account name, a global config git cannot read, or one command naming
+  two GitHub owners exits 4 with one stderr line and the fix, and the helper
+  answers `quit=1`;
+- non-github.com targets (`GH_HOST`, `--hostname`, `-R ghe.example.com/...`,
+  a GitLab `origin`) and `gh auth ...` still pass through untouched.
+
+Unset or empty, behavior is unchanged: unmapped owners and ownerless commands
+use gh's active account, and the wrapper passes through when a mapped
+account has no token. Because the key is reserved, a GitHub owner literally
+named `default` always uses the default account. The doctor probes `default`
+like any mapped owner; in-repository checks still report unmapped owners as
+skipped.
 
 ## Rotate or replace a token
 
@@ -252,7 +290,10 @@ changing `gh`'s active account:
    repo and no `-R` is given, when the target is not `github.com`, when the
    owner is unmapped, when `gh` has no token for the mapped account, or on any
    parsing doubt, it passes through cleanly to the real `gh` without setting
-   `GH_TOKEN`.
+   `GH_TOKEN`. With `ghaccount.default` set, unmapped owners and ownerless
+   commands use that account and an unresolvable github.com account fails
+   closed instead (see [Default account for unmapped
+   owners](#default-account-for-unmapped-owners)).
 
 ### Installing the wrapper
 

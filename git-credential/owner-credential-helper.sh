@@ -11,7 +11,10 @@
 # path prints nothing and exits 0, so the next helper (gh's own) answers. A
 # mapped owner whose token cannot be read fails closed: it prints `quit=1`, so
 # git stops instead of trying the active gh account, and names the owner and
-# account on stderr. The token is written only to stdout, in protocol form.
+# account on stderr. With the optional reserved key `ghaccount.default` set, an
+# unmapped github.com owner gets that account the same way (and fails closed
+# the same way) instead of falling through to gh's active account. The token
+# is written only to stdout, in protocol form.
 # `store` and `erase` do nothing. Only the global config (with its includes)
 # is read, never a repository's own config.
 set -u
@@ -209,13 +212,18 @@ gh_path() {
 }
 
 refuse() {
-  printf 'owner-credential-helper: owner %s maps to gh account %s, but %s; fix: gh auth login -h github.com (sign in as %s)\n' \
-    "$1" "$2" "$3" "$2" >&2
+  if [ "${4:-}" = default ]; then
+    printf 'owner-credential-helper: owner %s is unmapped and ghaccount.default names gh account %s, but %s; fix: gh auth login -h github.com (sign in as %s)\n' \
+      "$1" "$2" "$3" "$2" >&2
+  else
+    printf 'owner-credential-helper: owner %s maps to gh account %s, but %s; fix: gh auth login -h github.com (sign in as %s)\n' \
+      "$1" "$2" "$3" "$2" >&2
+  fi
   printf 'quit=1\n'
 }
 
 get() {
-  local LC_ALL=C line protocol="" host="" path="" owner account gh token
+  local LC_ALL=C line protocol="" host="" path="" owner account gh token key="" via=map rc=1
   while IFS= read -r line; do
     [ -n "$line" ] || break
     case "$line" in
@@ -230,19 +238,39 @@ get() {
   host=${host%:443}
   [ "$protocol" = https ] && [ "$host" = github.com ] && [ -n "$path" ] || return 0
   owner=${path%%/*}
-  # A git config variable name: a letter, then letters, digits and hyphens.
-  case "$owner" in [A-Za-z]*) ;; *) return 0 ;; esac
-  case "$owner" in *[!A-Za-z0-9-]*) return 0 ;; esac
+  # A GitHub owner: letters, digits and hyphens. A git config variable name
+  # must also start with a letter, so `1password` can never be mapped.
+  case "$owner" in ''|*[!A-Za-z0-9-]*) return 0 ;; esac
+  case "$owner" in [A-Za-z]*) key="ghaccount.$owner" ;; esac
   # Exit 1 means no mapping; anything higher is a config error: fail closed.
-  account=$(gcfg --get "ghaccount.$owner") || {
-    [ $? -eq 1 ] || {
-      printf 'owner-credential-helper: cannot read ghaccount.%s; fix: run git config --global --includes --get ghaccount.%s to see the error\n' \
-        "$owner" "$owner" >&2
-      printf 'quit=1\n'
-    }
+  if [ -n "$key" ]; then
+    rc=0
+    account=$(gcfg --get "$key") || rc=$?
+  fi
+  if [ "$rc" -eq 1 ]; then
+    # Unmapped: use the optional ghaccount.default, else let the next helper
+    # (gh's own) answer with the active account, as before.
+    key=ghaccount.default
+    via=default
+    rc=0
+    account=$(gcfg --get "$key") || rc=$?
+    [ "$rc" -ne 1 ] || return 0
+    [ "$rc" -ne 0 ] || [ -n "$account" ] || return 0
+  fi
+  if [ "$rc" -ne 0 ]; then
+    printf 'owner-credential-helper: cannot read %s; fix: run git config --global --includes --get %s to see the error\n' \
+      "$key" "$key" >&2
+    printf 'quit=1\n'
     return 0
-  }
-  case "$account" in ''|-*|*[!A-Za-z0-9-]*) refuse "$owner" "$account" "that is not an account name"; return 0 ;; esac
+  fi
+  case "$account" in
+    ''|-*|*[!A-Za-z0-9-]*)
+      printf 'owner-credential-helper: %s is not a gh account name; fix: git config --global %s <account>\n' \
+        "$key" "$key" >&2
+      printf 'quit=1\n'
+      return 0
+      ;;
+  esac
   # Probe mode: return the mapped account and the caller's nonce without
   # calling gh, so setup and the doctor can prove this helper answered.
   if [ -n "${GROUNDWORK_CREDENTIAL_PROBE:-}" ]; then
@@ -251,9 +279,9 @@ get() {
       *) printf 'username=%s\npassword=%s\n' "$account" "$GROUNDWORK_CREDENTIAL_PROBE"; return 0 ;;
     esac
   fi
-  gh=$(gh_path) || { refuse "$owner" "$account" "gh was not found"; return 0; }
+  gh=$(gh_path) || { refuse "$owner" "$account" "gh was not found" "$via"; return 0; }
   token=$(GROUNDWORK_GH_WRAPPER_SEEN=1 GH_PROMPT_DISABLED=1 "$gh" auth token -h github.com -u "$account" </dev/null 2>/dev/null) || token=
-  case "$token" in ''|*[[:space:]]*) refuse "$owner" "$account" "gh has no token for it"; return 0 ;; esac
+  case "$token" in ''|*[[:space:]]*) refuse "$owner" "$account" "gh has no token for it" "$via"; return 0 ;; esac
   printf 'username=%s\npassword=%s\n' "$account" "$token"
 }
 

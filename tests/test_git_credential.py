@@ -1280,6 +1280,686 @@ class GitCredentialTest(unittest.TestCase):
         cred_map = dict(line.split("=", 1) for line in nested_cred_out.read_text().splitlines())
         self.assertEqual((cred_map["username"], cred_map["password"]), ("jdocker8", "tok-jdocker8"))
 
+    # `[ghaccount] default = <account>`: unmapped owners and ownerless gh
+    # commands use the default account instead of gh's active one, explicit
+    # owner maps still win, and an unresolvable account fails closed.
+    # gh's active account (first in FAKE_GH_ACCOUNTS) is work-user throughout,
+    # so any pass-through would visibly run as work-user.
+    def map_(self, default=None):
+        self.env["FAKE_GH_ACCOUNTS"] = "work-user personal-user"
+        self.wrap_dir = self.t / "wrap-bin"
+        self.wrap_env = dict(self.env, PATH=f"{self.wrap_dir}:{self.env['PATH']}")
+        self.oss = self.repo("oss", "https://github.com/oss-org/project.git")
+        self.work = self.repo("work", "https://github.com/work-org/app.git")
+        args = ["--map", "personal-user=personal-user", "--map", "work-org=work-user",
+                "--install-gh-wrapper", self.wrap_dir]
+        if default:
+            args += ["--map", f"default={default}"]
+        r = self.run_(SETUP, *args, env=self.wrap_env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def wgh(self, *args, cwd=None, accounts=None, **extra):
+        env = dict(self.wrap_env, **extra)
+        if accounts is not None:
+            env["FAKE_GH_ACCOUNTS"] = accounts
+        res, rec = self._run_wrapper("gh", *args, cwd=cwd or self.oss, env=env)
+        self.assertNotIn("tok-", res.stdout + res.stderr)
+        return res, rec
+
+    def assert_token(self, args, token, **kw):
+        res, rec = self.wgh(*args, **kw)
+        self.assertEqual(res.returncode, 0, (args, res.stderr))
+        self.assertEqual((rec.get("GH_TOKEN_SET"), rec.get("GH_TOKEN_VAL")), ("1", token), args)
+
+    def assert_passthrough(self, args, **kw):
+        res, rec = self.wgh(*args, **kw)
+        self.assertEqual(res.returncode, 0, (args, res.stderr))
+        self.assertEqual(rec.get("GH_TOKEN_SET"), "", args)
+        return rec
+
+    def assert_refused(self, args, needle, **kw):
+        res, rec = self.wgh(*args, **kw)
+        self.assertEqual(res.returncode, 4, (args, res.stderr))
+        self.assertEqual(rec, {}, f"real gh ran for {args}")  # fails before exec
+        self.assertIn(needle, res.stderr, args)
+
+    def fill_env(self, path, accounts=None, probe=None):
+        env = dict(self.env)
+        if accounts is not None:
+            env["FAKE_GH_ACCOUNTS"] = accounts
+        if probe:
+            env["GROUNDWORK_CREDENTIAL_PROBE"] = probe
+        return self.git("credential", "fill", env=env,
+                        input=f"protocol=https\nhost=github.com\npath={path}\n\n")
+
+    def test_explicit_owner_map_overrides_default(self):
+        self.map_(default="personal-user")
+        for args in (["pr", "list", "-R", "work-org/app"], ["repo", "view", "Work-Org/app"],
+                     ["api", "repos/work-org/app/pulls"],
+                     ["pr", "view", "https://github.com/work-org/app/pull/1"]):
+            self.assert_token(args, "tok-work-user")
+        self.assert_token(["pr", "list"], "tok-work-user", cwd=self.work)
+        got = dict(l.split("=", 1) for l in self.fill_env("work-org/app.git").stdout.splitlines())
+        self.assertEqual((got["username"], got["password"]), ("work-user", "tok-work-user"))
+
+    def test_explicit_owner_missing_token_fails_closed_despite_default(self):
+        self.map_(default="personal-user")
+        # work-user is logged out; personal-user (the default) still has a token.
+        for args in (["pr", "list", "-R", "work-org/app"], ["api", "repos/work-org/app"]):
+            self.assert_refused(args, "ghaccount.work-org maps to gh account work-user, but gh has no token",
+                                accounts="personal-user")
+        self.assert_refused(["pr", "list"], "gh auth login -h github.com (sign in as work-user)",
+                            cwd=self.work, accounts="personal-user")
+        r = self.fill_env("work-org/app.git", accounts="personal-user")
+        self.assertEqual(r.returncode, 128, r.stdout)
+        self.assertIn("owner work-org maps to gh account work-user", r.stderr)
+        self.assertNotIn("tok-", r.stdout + r.stderr)
+
+    def test_unmapped_owner_routes_to_default(self):
+        self.map_(default="personal-user")
+        for args in (["pr", "list", "-R", "oss-org/project"], ["repo", "view", "oss-org/project"],
+                     ["repo", "view", "1digit-org/lib"], ["api", "repos/oss-org/project/pulls"],
+                     ["issue", "view", "https://github.com/oss-org/project/issues/7"],
+                     ["search", "prs", "--owner", "oss-org"]):
+            self.assert_token(args, "tok-personal-user", cwd=self.work)
+        self.assert_token(["pr", "list"], "tok-personal-user", cwd=self.oss)
+        self.assert_token(["pr", "list"], "tok-personal-user", cwd=self.work,
+                          GH_REPO="oss-org/project")
+        # The reserved key: an owner literally named `default` uses the default account.
+        self.assert_token(["repo", "view", "default/repo"], "tok-personal-user")
+        # The HTTPS credential helper applies the same default (including probe mode).
+        for path in ("oss-org/project.git", "1digit-org/lib.git"):
+            got = dict(l.split("=", 1) for l in self.fill_env(path).stdout.splitlines())
+            self.assertEqual((got["username"], got["password"]), ("personal-user", "tok-personal-user"), path)
+        r = self.run_(self.installed, "get", env=dict(self.env, GROUNDWORK_CREDENTIAL_PROBE="nonce-1"),
+                      input="protocol=https\nhost=github.com\npath=oss-org/project\n\n")
+        self.assertEqual((r.returncode, r.stdout), (0, "username=personal-user\npassword=nonce-1\n"))
+        # Not a GitHub owner at all: still nothing from our helper.
+        r = self.run_(self.installed, "get", input="protocol=https\nhost=github.com\npath=a_b/c\n\n")
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        # Setup's nonce probe and the doctor accept the reserved key.
+        res = self.check(rc=0)
+        self.assertIn("ok: default uses personal-user (outside any repository)", res.stdout)
+
+    def test_ownerless_command_routes_to_default_unless_env_token(self):
+        self.map_(default="personal-user")
+        for args in (["search", "issues", "fix"], ["status"], ["gist", "list"], ["repo", "list"],
+                     ["repo", "create", "new-repo"], ["org", "list"]):
+            self.assert_token(args, "tok-personal-user", cwd=self.work)
+        # Outside any repository even repo-scoped commands are ownerless.
+        self.assert_token(["api", "user"], "tok-personal-user", cwd=self.t)
+        self.assert_token(["pr", "list"], "tok-personal-user", cwd=self.t)
+        # Caller tokens always win, untouched.
+        rec = self.assert_passthrough(["search", "issues", "fix"], GITHUB_TOKEN="caller-tok")
+        self.assertEqual(rec["GITHUB_TOKEN_VAL"], "caller-tok")
+        res, rec = self.wgh("api", "user", cwd=self.t, GH_TOKEN="caller-tok")
+        self.assertEqual(rec["GH_TOKEN_VAL"], "caller-tok")
+        # Non-github.com targets and `gh auth` never get a github.com token.
+        self.assert_passthrough(["pr", "list", "-R", "ghe.example.com/oss-org/project"])
+        self.assert_passthrough(["pr", "view", "https://acme.ghe.com/oss-org/project/pull/1"])
+        self.assert_passthrough(["search", "issues", "fix"], GH_HOST="acme.ghe.com")
+        self.assert_passthrough(["auth", "status"], FAKE_GH_RECORD_AUTH="1")
+        gitlab = self.repo("gitlab", "https://gitlab.com/oss-org/project.git")
+        self.assert_passthrough(["pr", "list"], cwd=gitlab)
+        # Two GitHub owners in one command: no single account is right.
+        self.assert_refused(["pr", "view", "https://github.com/oss-org/a/pull/1",
+                             "https://github.com/work-org/b/pull/2"], "more than one GitHub owner")
+
+    def test_default_without_token_fails_closed(self):
+        self.map_(default="ghost-user")  # not logged in to gh
+        for args, cwd in ((["search", "issues", "fix"], self.work), (["pr", "list"], self.oss),
+                          (["pr", "list", "-R", "oss-org/project"], self.work), (["api", "user"], self.t)):
+            self.assert_refused(args, "ghaccount.default maps to gh account ghost-user, but gh has no token",
+                                cwd=cwd)
+        # Explicit maps are unaffected by a broken default.
+        self.assert_token(["pr", "list"], "tok-work-user", cwd=self.work)
+        r = self.fill_env("oss-org/project.git")
+        self.assertEqual(r.returncode, 128, r.stdout)
+        self.assertIn("owner oss-org is unmapped and ghaccount.default names gh account ghost-user", r.stderr)
+        self.assertNotIn("tok-", r.stdout + r.stderr)
+        # A default that is not an account name, or a config git cannot read, fails closed too.
+        self.git("config", "--file", self.owned, "ghaccount.default", "-bad")
+        self.assert_refused(["search", "issues", "fix"], "ghaccount.default is not a gh account name")
+        self.git("config", "--file", self.owned, "ghaccount.default", "personal-user")
+        with self.gitconfig.open("a") as f:
+            f.write("[broken\n")
+        self.assert_refused(["search", "issues", "fix"], "cannot read ghaccount.default")
+
+    def test_unset_default_keeps_legacy_passthrough(self):
+        self.map_()
+        for args, cwd in ((["pr", "list", "-R", "oss-org/project"], self.work), (["pr", "list"], self.oss),
+                          (["search", "issues", "fix"], self.work), (["api", "user"], self.t),
+                          (["pr", "view", "https://github.com/oss-org/a/pull/1",
+                            "https://github.com/work-org/b/pull/2"], self.oss)):
+            self.assert_passthrough(args, cwd=cwd)
+        # Legacy: a mapped owner whose account is logged out passes through.
+        self.assert_passthrough(["pr", "list"], cwd=self.work, accounts="personal-user")
+        self.assert_token(["pr", "list"], "tok-work-user", cwd=self.work)
+        # An empty default is the same as unset.
+        self.git("config", "--file", self.owned, "ghaccount.default", "")
+        self.assert_passthrough(["search", "issues", "fix"])
+        got = dict(l.split("=", 1) for l in self.fill_env("oss-org/project.git").stdout.splitlines())
+        self.assertEqual(got["password"], "tok-work-user")  # gh's own helper, active account
+
+    def test_strict_owner_flag_invalid_and_mixed_targets(self):
+        self.map_(default="personal-user")
+        # `@me` (case-insensitive) routes to ghaccount.default when sole target.
+        for args in (
+            ["search", "prs", "--owner", "@me"],
+            ["search", "prs", "--owner=@ME"],
+            ["search", "prs", "--owner", "@me,@ME"],
+            ["project", "list", "--owner", "@me"],
+        ):
+            self.assert_token(args, "tok-personal-user", cwd=self.work)
+
+        # Identical comma-separated --owner values resolve cleanly.
+        self.assert_token(["search", "prs", "--owner", "oss-org,oss-org"], "tok-personal-user", cwd=self.work)
+        self.assert_token(["search", "prs", "--owner=work-org,WORK-ORG"], "tok-work-user", cwd=self.oss)
+
+        # Conflicting --owner values (including @me + explicit owner or comma-separated) fail closed.
+        for args in (
+            ["search", "prs", "--owner", "@me", "--owner", "work-org"],
+            ["search", "prs", "--owner", "@me,work-org"],
+            ["search", "prs", "--owner", "oss-org,work-org"],
+            ["search", "prs", "--owner=oss-org,work-org"],
+        ):
+            self.assert_refused(args, "more than one GitHub owner", cwd=self.work)
+
+        # Empty or invalid --owner values and invalid github.com targets fail closed under strict=1.
+        for args in (
+            ["search", "prs", "--owner", ""],
+            ["search", "prs", "--owner="],
+            ["search", "prs", "--owner", "oss-org,"],
+            ["search", "prs", "--owner", "bad_name"],
+            ["search", "prs", "--owner", "oss-org,bad_name"],
+            ["pr", "list", "-R", "bad_name/repo"],
+            ["pr", "list", "-R", "github.com/bad_name/repo"],
+            ["api", "users/bad_name"],
+            ["repo", "view", "bad_name/repo"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+        self.assert_refused(["pr", "list"], "invalid GitHub owner", cwd=self.work, GH_REPO="bad_name/repo")
+
+        # Mixed foreign-host + github.com explicit targets fail closed under strict=1.
+        for args in (
+            ["pr", "view", "https://acme.ghe.com/oss-org/a/pull/1", "https://github.com/work-org/b/pull/2"],
+            ["pr", "view", "https://github.com/work-org/b/pull/2", "https://acme.ghe.com/oss-org/a/pull/1"],
+            ["pr", "view", "https://acme.ghe.com/oss-org/a/pull/1", "--owner", "@me"],
+            ["pr", "view", "https://acme.ghe.com/oss-org/a/pull/1", "--owner", "work-org"],
+        ):
+            self.assert_refused(args, "mix GitHub and non-GitHub hosts", cwd=self.work)
+
+        # Legacy mode (ghaccount.default unset) preserves passthrough for all of these.
+        self.git("config", "--file", self.owned, "--unset", "ghaccount.default")
+        for args in (
+            ["search", "prs", "--owner", "@me"],
+            ["search", "prs", "--owner", "@me", "--owner", "work-org"],
+            ["search", "prs", "--owner", "oss-org,work-org"],
+            ["search", "prs", "--owner", ""],
+            ["search", "prs", "--owner="],
+            ["pr", "list", "-R", "bad_name/repo"],
+            ["api", "users/bad_name"],
+            ["pr", "view", "https://acme.ghe.com/oss-org/a/pull/1", "https://github.com/work-org/b/pull/2"],
+            ["pr", "view", "https://github.com/work-org/b/pull/2", "https://acme.ghe.com/oss-org/a/pull/1"],
+        ):
+            self.assert_passthrough(args, cwd=self.work)
+
+    def test_strict_repo_flag_and_github_url_classification(self):
+        self.map_(default="personal-user")
+
+        # Whitespace-padded -R and GH_REPO trim ASCII whitespace and route properly.
+        self.assert_token(["pr", "list", "-R", " work-org/repo "], "tok-work-user", cwd=self.oss)
+        self.assert_token(["pr", "list", "-R", " oss-org/repo "], "tok-personal-user", cwd=self.work)
+        self.assert_token(["pr", "list"], "tok-work-user", cwd=self.oss, GH_REPO=" work-org/repo ")
+        self.assert_token(["pr", "list", "-R", "github.com:443/work-org/app"], "tok-work-user", cwd=self.oss)
+
+        # Empty GH_REPO="" is treated as unset (falls back to cwd origin or default).
+        self.assert_token(["pr", "list"], "tok-work-user", cwd=self.work, GH_REPO="")
+        self.assert_token(["search", "prs", "fix"], "tok-personal-user", cwd=self.work, GH_REPO="")
+
+        # Empty or whitespace-only -R and whitespace-only GH_REPO fail closed under strict=1.
+        for args in (
+            ["pr", "list", "-R", ""],
+            ["pr", "list", "--repo="],
+            ["pr", "list", "-R="],
+            ["pr", "list", "-R", "   "],
+            ["pr", "list", "--repo", "   "],
+            ["pr", "list", "-R", "oss-org/a b"],
+            ["pr", "list", "-R", "foo"],
+            ["pr", "list", "-R", "a/b/c/d"],
+            ["pr", "list", "-R", "foo/bar/baz"],
+            ["search", "prs", "-R", "github.com/oss-org/a,bad_name"],
+            ["search", "prs", "-R", "oss-org/a,"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+        self.assert_refused(["pr", "list"], "invalid GitHub owner", cwd=self.work, GH_REPO="   ")
+
+        # Comma-separated and repeated -R with matching owners route cleanly.
+        self.assert_token(["search", "prs", "-R", "oss-org/a,oss-org/b"], "tok-personal-user", cwd=self.work)
+        self.assert_token(["search", "prs", "-R", "work-org/a,WORK-ORG/b"], "tok-work-user", cwd=self.oss)
+        self.assert_token(["pr", "list", "-R", "oss-org/a", "-R", "oss-org/b"], "tok-personal-user", cwd=self.work)
+        self.assert_token(["search", "prs", "test", "--owner", "work-org", "-R", "work-org/a"],
+                          "tok-work-user", cwd=self.oss)
+
+        # Conflicting comma-separated, repeated, or mixed -R + explicit targets fail closed under strict=1.
+        for args in (
+            ["search", "prs", "-R", "oss-org/a,work-org/b"],
+            ["pr", "list", "-R", "oss-org/a", "-R", "work-org/b"],
+            ["search", "prs", "test", "--owner", "work-org", "-R", "oss-org/a"],
+            ["search", "prs", "test", "--owner", "@me", "-R", "oss-org/a"],
+            ["pr", "view", "-R", "oss-org/a", "https://github.com/work-org/b/pull/1"],
+        ):
+            self.assert_refused(args, "more than one GitHub owner", cwd=self.work)
+
+        # Mixing foreign hosts with github.com targets in -R or positional args fails closed under strict=1.
+        for args in (
+            ["pr", "list", "-R", "work-org/b", "-R", "ghe.example.com/x/y"],
+            ["pr", "view", "-R", "ghe.example.com/x/y", "https://github.com/oss-org/a/pull/1"],
+            ["pr", "view", "-R", "oss-org/a", "https://acme.ghe.com/x/y/pull/1"],
+        ):
+            self.assert_refused(args, "mix GitHub and non-GitHub hosts", cwd=self.work)
+
+        # Purely foreign targets still pass through without a github.com token.
+        self.assert_passthrough(["pr", "view", "-R", "ghe.example.com/x/y",
+                                 "https://acme.ghe.com/x/y/pull/1"], cwd=self.work)
+
+        # github.com URLs lacking <owner>/<repo> are never treated as foreign; fail closed under strict=1.
+        for args in (
+            ["pr", "view", "https://github.com/oss-org"],
+            ["pr", "view", "https://github.com/"],
+            ["pr", "view", "https://github.com/oss-org/"],
+            ["pr", "view", "https://github.com:443/oss-org"],
+            ["pr", "view", "git@github.com:oss-org"],
+            ["api", "https://api.github.com/repos/bad_name/r"],
+            ["api", "https://github.com/oss-org"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+
+        # api.github.com URLs (with or without :443 or path) route properly and never pass through as foreign.
+        for args in (
+            ["api", "https://api.github.com"],
+            ["api", "https://api.github.com/"],
+            ["api", "https://api.github.com/user"],
+            ["api", "https://api.github.com:443/rate_limit"],
+        ):
+            self.assert_token(args, "tok-personal-user", cwd=self.work)
+        for args in (
+            ["api", "https://api.github.com:443/repos/work-org/r"],
+            ["api", "https://api.github.com/orgs/work-org/repos"],
+            ["api", "https://api.github.com/users/work-org"],
+        ):
+            self.assert_token(args, "tok-work-user", cwd=self.oss)
+        self.assert_token(["api", "https://api.github.com/repos/{owner}/{repo}/pulls"],
+                          "tok-work-user", cwd=self.work)
+
+        # Legacy mode (ghaccount.default unset) preserves passthrough for empty/invalid/conflicting -R
+        # and malformed github.com / ownerless api.github.com URLs.
+        self.git("config", "--file", self.owned, "--unset", "ghaccount.default")
+        for args in (
+            ["pr", "list", "-R", ""],
+            ["pr", "list", "--repo="],
+            ["search", "prs", "-R", "oss-org/a,work-org/b"],
+            ["search", "prs", "-R", "github.com/oss-org/a,bad_name"],
+            ["pr", "list", "-R", "oss-org/a", "-R", "work-org/b"],
+            ["pr", "list", "-R", "work-org/b", "-R", "ghe.example.com/x/y"],
+            ["pr", "view", "https://github.com/oss-org"],
+            ["pr", "view", "https://github.com/"],
+            ["api", "https://api.github.com"],
+            ["api", "https://api.github.com:443/rate_limit"],
+        ):
+            self.assert_passthrough(args, cwd=self.work)
+
+    def test_helper_redacts_invalid_account_value_on_stderr(self):
+        self.map_(default="personal-user")
+        secret_pat = "ghp_secret123"
+        # Invalid account in ghaccount.default must fail closed and never echo the raw value.
+        self.git("config", "--file", self.owned, "ghaccount.default", secret_pat)
+        r = self.run_(self.installed, "get",
+                      input="protocol=https\nhost=github.com\npath=oss-org/project.git\n\n")
+        self.assertEqual((r.returncode, r.stdout), (0, "quit=1\n"))
+        self.assertIn("ghaccount.default is not a gh account name", r.stderr)
+        self.assertIn("git config --global ghaccount.default <account>", r.stderr)
+        self.assertNotIn(secret_pat, r.stdout + r.stderr)
+
+        # Same for an explicit ghaccount.<owner> mapping.
+        self.git("config", "--file", self.owned, "ghaccount.work-org", secret_pat)
+        r = self.run_(self.installed, "get",
+                      input="protocol=https\nhost=github.com\npath=work-org/app.git\n\n")
+        self.assertEqual((r.returncode, r.stdout), (0, "quit=1\n"))
+        self.assertIn("ghaccount.work-org is not a gh account name", r.stderr)
+        self.assertIn("git config --global ghaccount.work-org <account>", r.stderr)
+        self.assertNotIn(secret_pat, r.stdout + r.stderr)
+
+    def test_url_query_fragment_subdomains_foreign_api_and_port_without_repo(self):
+        self.map_(default="personal-user")
+        gitlab = self.repo("gitlab-api", "https://gitlab.com/corp/proj.git")
+        local_origin = self.repo("local-origin-api", "/var/tmp/local-bare.git")
+
+        # 1. Strip #fragment and ?query BEFORE splitting host/path in classify_url.
+        for args in (
+            ["api", "https://api.github.com?q=a/b"],
+            ["api", "https://api.github.com#a/b"],
+            ["api", "https://api.github.com:443?q=a/b#c/d"],
+            ["api", "https://user@api.github.com?x=a@b:1/2"],
+        ):
+            self.assert_token(args, "tok-personal-user", cwd=self.work)
+        for args in (
+            ["pr", "view", "https://github.com?x=a/b"],
+            ["pr", "view", "https://github.com#x/y"],
+            ["pr", "view", "https://www.github.com?x=a/b"],
+            ["pr", "list", "-R", "https://github.com?x=a/b"],
+            ["pr", "list", "-R", "https://github.com#x/y"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+
+        # 2. Recognize ALL *.github.com hosts (go-gh auth.NormalizeHostname parity).
+        # www.github.com and github.com:443 in -R / GH_REPO / URLs:
+        for args, tok in (
+            (["pr", "list", "-R", "www.github.com/work-org/app"], "tok-work-user"),
+            (["pr", "list", "-R", "www.github.com:443/work-org/app"], "tok-work-user"),
+            (["pr", "list", "-R", "www.github.com/oss-org/proj"], "tok-personal-user"),
+            (["pr", "view", "https://www.github.com/work-org/app/pull/1"], "tok-work-user"),
+            (["pr", "view", "https://www.github.com:443/oss-org/proj/pull/1"], "tok-personal-user"),
+            (["repo", "view", "www.github.com/work-org/app"], "tok-work-user"),
+        ):
+            self.assert_token(args, tok, cwd=self.oss)
+        self.assert_token(["pr", "list"], "tok-work-user", cwd=self.oss,
+                          GH_REPO="www.github.com/work-org/app")
+        for args in (
+            ["pr", "view", "https://www.github.com/oss-org"],
+            ["pr", "list", "-R", "www.github.com/bad_name/proj"],
+            ["pr", "list", "-R", "www.github.com:8443/work-org/app"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+
+        # uploads.github.com URLs: /repos/<owner>/<repo>... extracts owner; other paths fail closed.
+        self.assert_token(["api", "https://uploads.github.com/repos/work-org/app/releases/1/assets"],
+                          "tok-work-user", cwd=self.oss)
+        self.assert_token(["api", "https://uploads.github.com:443/repos/oss-org/proj/releases/1/assets"],
+                          "tok-personal-user", cwd=self.work)
+        self.assert_token(["api", "https://uploads.github.com/repos/{owner}/{repo}/releases/1/assets"],
+                          "tok-work-user", cwd=self.work)
+        for args in (
+            ["api", "https://uploads.github.com/repos/work-org"],
+            ["api", "https://uploads.github.com/repos/work-org/"],
+            ["api", "https://uploads.github.com/repos/bad_name/app"],
+            ["api", "https://uploads.github.com/user"],
+            ["api", "https://uploads.github.com/"],
+            ["api", "https://uploads.github.com/orgs/work-org"],
+            ["api", "https://uploads.github.com/users/work-org"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+
+        # Other *.github.com URLs and -R items fail closed under strict=1 (never foreign).
+        for args in (
+            ["pr", "view", "https://gist.github.com/oss-org/12345"],
+            ["pr", "view", "https://codeload.github.com/oss-org/proj/zip/main"],
+            ["pr", "list", "-R", "gist.github.com/oss-org/proj"],
+            ["pr", "list", "-R", "codeload.github.com/oss-org/proj"],
+            ["pr", "list", "-R", "api.github.com/oss-org/proj"],
+            ["pr", "list", "-R", "uploads.github.com/oss-org/proj"],
+            ["pr", "list", "-R", "https://gist.github.com/oss-org/12345"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+
+        # --hostname / GH_HOST for api.github.com and other *.github.com hosts:
+        self.assert_token(["api", "--hostname", "api.github.com", "/repos/work-org/app"],
+                          "tok-work-user", cwd=self.oss)
+        self.assert_token(["api", "--hostname", "API.GITHUB.COM:443", "/user"],
+                          "tok-personal-user", cwd=self.t)
+        self.assert_token(["pr", "list", "-R", "oss-org/proj"],
+                          "tok-personal-user", cwd=self.work, GH_HOST="api.github.com")
+        self.assert_token(["pr", "list"], "tok-work-user", cwd=self.work, GH_HOST="github.com:443")
+        # Unambiguous explicit owners on uploads.github.com and www.github.com:
+        self.assert_token(["api", "--hostname", "uploads.github.com", "repos/work-org/app/releases/1/assets"],
+                          "tok-work-user", cwd=self.oss)
+        self.assert_token(["api", "repos/oss-org/proj/releases/1/assets"],
+                          "tok-personal-user", cwd=self.work, GH_HOST="uploads.github.com")
+        self.assert_token(["pr", "list", "--hostname", "www.github.com", "-R", "work-org/app"],
+                          "tok-work-user", cwd=self.oss)
+        self.assert_token(["repo", "view", "oss-org/proj"],
+                          "tok-personal-user", cwd=self.work, GH_HOST="www.github.com")
+        # Ambiguous/unsupported *.github.com in --hostname / GH_HOST fail closed under strict=1:
+        for args, extra in (
+            (["api", "--hostname", "uploads.github.com", "/user"], {}),
+            (["api", "--hostname", "uploads.github.com", "/orgs/work-org"], {}),
+            (["api", "--hostname", "uploads.github.com", "repos/work-org"], {}),
+            (["pr", "list", "--hostname", "uploads.github.com", "-R", "work-org/app"], {}),
+            (["pr", "list", "--hostname", "www.github.com"], {}),
+            (["search", "prs", "fix"], {"GH_HOST": "www.github.com"}),
+            (["search", "prs", "--owner", "@me"], {"GH_HOST": "www.github.com"}),
+            (["gist", "list"], {"GH_HOST": "gist.github.com"}),
+            (["api", "--hostname", "gist.github.com", "/gists"], {}),
+            (["pr", "list"], {"GH_HOST": "codeload.github.com"}),
+            (["pr", "list"], {"GH_HOST": "github.com:8443"}),
+        ):
+            res, rec = self.wgh(*args, cwd=self.work, **extra)
+            self.assertEqual(res.returncode, 4, (args, extra, res.stderr))
+            self.assertEqual(rec, {}, f"real gh ran for {args} {extra}")
+
+        # 3. Relative `gh api` endpoints inside a repo with foreign or invalid origin.
+        for repo_dir in (gitlab, local_origin):
+            for args in (
+                ["api", "user"],
+                ["api", "/rate_limit"],
+                ["api", "graphql", "-f", "query={ viewer { login } }"],
+            ):
+                self.assert_token(args, "tok-personal-user", cwd=repo_dir)
+            for args in (
+                ["api", "repos/{owner}/{repo}/pulls"],
+                ["api", "repos/:owner/:repo/issues"],
+                ["api", "https://api.github.com/repos/{owner}/{repo}/pulls"],
+            ):
+                res, rec = self.wgh(*args, cwd=repo_dir)
+                self.assertEqual(res.returncode, 4, (repo_dir, args, res.stderr))
+                self.assertEqual(rec, {}, f"real gh ran for {repo_dir} {args}")
+        # Explicit foreign host on `gh api` still passes through inside gitlab repo.
+        self.assert_passthrough(["api", "--hostname", "acme.ghe.com", "user"], cwd=gitlab)
+        self.assert_passthrough(["api", "user"], cwd=gitlab, GH_HOST="acme.ghe.com")
+        self.assert_passthrough(["api", "https://acme.ghe.com/api/v3/user"], cwd=gitlab)
+        self.assert_passthrough(["pr", "list"], cwd=gitlab)
+
+        # 4. github.com:<port>/<owner> without /<repo> must not parse <port> as owner.
+        for args in (
+            ["pr", "list", "-R", "github.com:443/oss-org"],
+            ["pr", "view", "github.com:443/oss-org"],
+            ["pr", "list", "-R", "www.github.com:443/oss-org"],
+            ["pr", "view", "www.github.com:443/oss-org"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+        # Valid leading-digit owner in SCP URL still routes cleanly.
+        self.assert_token(["pr", "list", "-R", "git@github.com:1password/op.git"],
+                          "tok-personal-user", cwd=self.work)
+
+        # Legacy mode (strict=0, ghaccount.default unset): all of the above pass through cleanly.
+        self.git("config", "--file", self.owned, "--unset", "ghaccount.default")
+        for args, cwd, extra in (
+            (["api", "https://api.github.com?q=a/b"], self.work, {}),
+            (["api", "https://api.github.com#a/b"], self.work, {}),
+            (["pr", "view", "https://github.com?x=a/b"], self.work, {}),
+            (["pr", "list", "-R", "https://github.com?x=a/b"], self.work, {}),
+            (["pr", "view", "https://www.github.com/oss-org"], self.work, {}),
+            (["api", "https://uploads.github.com/user"], self.work, {}),
+            (["pr", "view", "https://gist.github.com/oss-org/12345"], self.work, {}),
+            (["pr", "list", "-R", "gist.github.com/oss-org/proj"], self.work, {}),
+            (["pr", "list", "--hostname", "www.github.com"], self.work, {}),
+            (["api", "--hostname", "uploads.github.com", "/user"], self.work, {}),
+            (["gist", "list"], self.work, {"GH_HOST": "gist.github.com"}),
+            (["api", "user"], gitlab, {}),
+            (["api", "/rate_limit"], gitlab, {}),
+            (["api", "graphql"], gitlab, {}),
+            (["api", "repos/{owner}/{repo}/pulls"], gitlab, {}),
+            (["api", "user"], local_origin, {}),
+            (["api", "repos/{owner}/{repo}/pulls"], local_origin, {}),
+            (["pr", "list", "-R", "github.com:443/oss-org"], self.work, {}),
+            (["pr", "view", "github.com:443/oss-org"], self.work, {}),
+        ):
+            self.assert_passthrough(args, cwd=cwd, **extra)
+
+    def test_host_validation_ssh_github_and_scp_numeric_owner(self):
+        self.map_(default="personal-user")
+
+        # 1. Reject @, /, and malformed characters in GH_HOST, --hostname, and -R HOST/OWNER/REPO.
+        for bad_host in (
+            "evil.com/@api.github.com",
+            "evil.com:443/@api.github.com",
+            "evil.com/@API.GITHUB.COM",
+            "user@github.com",
+            "github.com:",
+        ):
+            self.assert_refused(["api", "/user"], "invalid host in GH_HOST/--hostname",
+                                cwd=self.work, GH_HOST=bad_host)
+            self.assert_refused(["api", "--hostname", bad_host, "/user"],
+                                "invalid host in GH_HOST/--hostname", cwd=self.work)
+            self.assert_refused(["pr", "list", f"--hostname={bad_host}"],
+                                "invalid host in GH_HOST/--hostname", cwd=self.work)
+
+        # Malformed non-GitHub hosts fail closed under strict=1.
+        for bad_other in ("evil.com/path", "bad host", "evil.com:abc"):
+            self.assert_refused(["pr", "list"], "invalid host in GH_HOST/--hostname",
+                                cwd=self.work, GH_HOST=bad_other)
+
+        # -R / GH_REPO / positional HOST/OWNER/REPO with @ in HOST fails closed under strict=1.
+        for args in (
+            ["pr", "list", "-R", "user@github.com/work-org/app"],
+            ["repo", "view", "user@github.com/work-org/app"],
+            ["pr", "list", "-R", "github.com:/work-org/app"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+        self.assert_refused(["pr", "list"], "invalid GitHub owner",
+                            cwd=self.work, GH_REPO="user@github.com/work-org/app")
+
+        # 2. Direct ssh.github.com and ssh -G *.github.com alias resolution.
+        ssh_gh_scp = self.repo("ssh-gh-scp", "git@ssh.github.com:work-org/app.git")
+        ssh_gh_443 = self.repo("ssh-gh-443", "ssh://git@ssh.github.com:443/work-org/app.git")
+        ssh_gh_22 = self.repo("ssh-gh-22", "git+ssh://git@ssh.github.com:22/oss-org/proj.git")
+        ssh_gh_def = self.repo("ssh-gh-def", "ssh://git@ssh.github.com/work-org/app.git")
+        for repo_dir, tok in (
+            (ssh_gh_scp, "tok-work-user"),
+            (ssh_gh_443, "tok-work-user"),
+            (ssh_gh_22, "tok-personal-user"),
+            (ssh_gh_def, "tok-work-user"),
+        ):
+            self.assert_token(["pr", "list"], tok, cwd=repo_dir)
+        for args, tok in (
+            (["pr", "list", "-R", "git@ssh.github.com:work-org/app.git"], "tok-work-user"),
+            (["pr", "list", "-R", "ssh://git@ssh.github.com:443/work-org/app.git"], "tok-work-user"),
+            (["pr", "list", "-R", "git+ssh://git@ssh.github.com/oss-org/proj.git"], "tok-personal-user"),
+            (["repo", "view", "git@ssh.github.com:work-org/app.git"], "tok-work-user"),
+        ):
+            self.assert_token(args, tok, cwd=self.oss)
+
+        # Unsupported port, incomplete path, https://, -R host, or GH_HOST on ssh.github.com fail closed.
+        for args in (
+            ["pr", "list", "-R", "ssh://git@ssh.github.com:2222/work-org/app.git"],
+            ["pr", "list", "-R", "git@ssh.github.com:work-org"],
+            ["pr", "view", "https://ssh.github.com/work-org/app"],
+            ["pr", "list", "-R", "ssh.github.com/work-org/app"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+        self.assert_refused(["pr", "list"], "unsupported GitHub host",
+                            cwd=self.work, GH_HOST="ssh.github.com")
+
+        # ssh -G alias resolution: ssh.github.com -> GitHub SSH; gist.github.com -> github_invalid; gitlab.com -> foreign.
+        ssh_cfg = self.t / "ssh_config_r2d"
+        ssh_cfg.write_text(
+            "Host gh-443\n"
+            "  HostName ssh.github.com\n"
+            "  Port 443\n"
+            "  User git\n\n"
+            "Host gh-gist\n"
+            "  HostName gist.github.com\n"
+            "  User git\n\n"
+            "Host gl-work\n"
+            "  HostName gitlab.com\n"
+            "  User git\n"
+        )
+        real_ssh = shutil.which("ssh")
+        self.assertIsNotNone(real_ssh, "ssh must be installed for ssh -G alias test")
+        ssh_bin = self.t / "ssh-bin-r2d"
+        ssh_bin.mkdir()
+        fake_ssh = ssh_bin / "ssh"
+        fake_ssh.write_text(f'#!/bin/sh\nexec "{real_ssh}" -F "{ssh_cfg}" "$@"\n')
+        fake_ssh.chmod(0o755)
+        ssh_path = f"{self.wrap_dir}:{ssh_bin}:{self.env['PATH']}"
+
+        alias_443 = self.repo("alias-443", "git@gh-443:work-org/app.git")
+        alias_443_url = self.repo("alias-443-url", "ssh://git@gh-443/oss-org/proj.git")
+        alias_443_bad = self.repo("alias-443-bad", "git@gh-443:work-org")
+        alias_gist = self.repo("alias-gist", "git@gh-gist:work-org/12345.git")
+        alias_gist_url = self.repo("alias-gist-url", "ssh://git@gh-gist/work-org/12345.git")
+        alias_gl = self.repo("alias-gl", "git@gl-work:work-org/app.git")
+
+        self.assert_token(["pr", "list"], "tok-work-user", cwd=alias_443, PATH=ssh_path)
+        self.assert_token(["pr", "list"], "tok-personal-user", cwd=alias_443_url, PATH=ssh_path)
+        self.assert_token(["pr", "list", "-R", "git@gh-443:work-org/app.git"],
+                          "tok-work-user", cwd=self.oss, PATH=ssh_path)
+        self.assert_refused(["pr", "list"], "invalid GitHub repository URL",
+                            cwd=alias_443_bad, PATH=ssh_path)
+        self.assert_refused(["pr", "list"], "invalid GitHub repository URL",
+                            cwd=alias_gist, PATH=ssh_path)
+        self.assert_refused(["pr", "list"], "invalid GitHub repository URL",
+                            cwd=alias_gist_url, PATH=ssh_path)
+        self.assert_refused(["pr", "list", "-R", "git@gh-gist:work-org/12345.git"],
+                            "invalid GitHub owner", cwd=self.work, PATH=ssh_path)
+        self.assert_passthrough(["pr", "list"], cwd=alias_gl, PATH=ssh_path)
+
+        # 3. SCP user@host:<digits>/<repo> parses <digits> as owner, never <port>;
+        #    3-segment git@github.com:443/work-org/repo.git is github_invalid.
+        scp_42 = self.repo("scp-42", "git@github.com:42/repo.git")
+        scp_443 = self.repo("scp-443", "git@github.com:443/repo.git")
+        scp_ssh_42 = self.repo("scp-ssh-42", "git@ssh.github.com:42/repo.git")
+        scp_3seg = self.repo("scp-3seg", "git@github.com:443/work-org/repo.git")
+        for repo_dir in (scp_42, scp_443, scp_ssh_42):
+            self.assert_token(["pr", "list"], "tok-personal-user", cwd=repo_dir)
+        for args in (
+            ["pr", "list", "-R", "git@github.com:42/repo.git"],
+            ["pr", "list", "-R", "git@github.com:443/repo.git"],
+            ["pr", "list", "-R", "git@ssh.github.com:42/repo.git"],
+            ["repo", "view", "git@github.com:42/repo.git"],
+            ["repo", "view", "git@github.com:443/repo.git"],
+        ):
+            self.assert_token(args, "tok-personal-user", cwd=self.work)
+
+        self.assert_refused(["pr", "list"], "invalid GitHub repository URL", cwd=scp_3seg)
+        for args in (
+            ["pr", "list", "-R", "git@github.com:443/work-org/repo.git"],
+            ["pr", "list", "-R", "git@github.com:443/work-org/repo"],
+            ["pr", "list", "-R", "git@ssh.github.com:443/work-org/repo.git"],
+            ["repo", "view", "git@github.com:443/work-org/repo.git"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+
+        # Bare host:<port>/<owner>/<repo> (no @) still parses :443 as port.
+        self.assert_token(["pr", "list", "-R", "github.com:443/oss-org/proj"],
+                          "tok-personal-user", cwd=self.work)
+        self.assert_token(["pr", "list", "-R", "github.com:443/work-org/app"],
+                          "tok-work-user", cwd=self.oss)
+        self.assert_refused(["pr", "list", "-R", "github.com:443/oss-org"],
+                            "invalid GitHub owner", cwd=self.work)
+        self.assert_refused(["pr", "list", "-R", "github.com:8443/work-org/app"],
+                            "invalid GitHub owner", cwd=self.work)
+
+        # Under strict=0 (ghaccount.default unset):
+        # - Malformed GH_HOST/--hostname containing github.com STILL fails closed (never injects GH_TOKEN).
+        # - Malformed non-GitHub GH_HOST, -R user@github.com/..., gist alias, and 3-segment SCP pass through cleanly.
+        self.git("config", "--file", self.owned, "--unset", "ghaccount.default")
+        for bad_host in ("evil.com/@api.github.com", "evil.com:443/@api.github.com", "user@github.com"):
+            self.assert_refused(["api", "/user"], "invalid host in GH_HOST/--hostname",
+                                cwd=self.work, GH_HOST=bad_host)
+            self.assert_refused(["api", "--hostname", bad_host, "/user"],
+                                "invalid host in GH_HOST/--hostname", cwd=self.work)
+        for args, cwd, extra in (
+            (["pr", "list"], self.work, {"GH_HOST": "evil.com/path"}),
+            (["pr", "list", "-R", "user@github.com/work-org/app"], self.work, {}),
+            (["pr", "list"], alias_gist, {"PATH": ssh_path}),
+            (["pr", "list", "-R", "git@gh-gist:work-org/12345.git"], self.work, {"PATH": ssh_path}),
+            (["pr", "list"], scp_3seg, {}),
+            (["pr", "list", "-R", "git@github.com:443/work-org/repo.git"], self.work, {}),
+            (["pr", "list", "-R", "git@github.com:42/repo.git"], self.work, {}),
+        ):
+            self.assert_passthrough(args, cwd=cwd, **extra)
+
 
 if __name__ == "__main__":
     unittest.main()
