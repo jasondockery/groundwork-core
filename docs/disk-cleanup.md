@@ -6,9 +6,9 @@ One contract for every Groundwork environment: regular cleanup keeps a machine's
 
 | Level | What it means | Steps |
 |---|---|---|
-| Automatic | Runs without asking. Removes only what its tool can rebuild, so nothing is lost. | Package-manager caches, `npm cache clean --force` when its `_cacache` is over 3 GiB, pinned to the cache path it checked, `docker builder prune` for cache unused for over 168 hours (a week), and platform steps such as `xcrun simctl delete unavailable` |
+| Automatic | Runs without asking. Removes only what its tool can rebuild, so nothing is lost. | Package-manager caches, `npm cache clean --force` when its `_cacache` is over 3 GiB, pinned to the cache path it checked, `docker builder prune` for cache unused for over 168 hours (a week), stale `~/.t3/scratch` entries older than 7 days with no dirty/unpushed Git work or live processes, and platform steps such as `xcrun simctl delete unavailable` |
 | Ask first | Shows the size, defaults to no, and needs a terminal. | `docker image prune --all`, simulator runtimes older than the newest per platform, and emptying the Trash |
-| Report only | Reads and prints. | Free space, the 10 biggest folders under `~` and `~/code` (plus `~/.cache` when it is at least 5 GiB), and extra paths such as iPhone backups |
+| Report only | Reads and prints. | Free space, the 10 biggest folders under `~` and `~/code` (plus `~/.cache` when it is at least 5 GiB), AI-agent workspace/session footprints (`~/.t3/worktrees`, `~/.t3/scratch`, `~/.claude/projects` when present), and extra paths such as iPhone backups |
 
 Nothing asks without a terminal: an ask-first step prints its size and how to clear it by hand. Only `y` or `yes` is a yes. Nothing runs until every question is answered, and a question nobody answers within 300 seconds means no. A step is checked again just before it acts, and it stops if what the question covered, or the size it stated, has changed.
 
@@ -28,7 +28,9 @@ Cleanup never deletes, moves, or prunes these, or anything inside them:
 
 The helper screens every cleanup command against this list before running it. A folder that contains a listed path is refused too, and a symlink cannot hide one. A command runs only when the helper or a steps file names it exactly, so any other subcommand of the same tool is refused. Where a named form takes further arguments, each one is checked when it runs, including a bare word, because cleanup runs from the home folder. A shell, an interpreter, a wrapper such as `env` or `nice`, or a file remover such as `rm` can never be named, because what it would touch cannot be checked. Cleanup goes through the tool that owns the cache. `sudo` is allowed only as `sudo -n COMMAND`, so a step never asks for a password. A step that needs it checks `dc_sudo_active` in its plan, and without active permission it stays not available and says what to run by hand.
 
-Emptying the Trash is the one exception to going through a cache-owning tool: it asks first (showing the count and size, defaulting to no) and uses the helper's own removal (`rm -rf`) from inside the verified Trash folder, so a path swapped for a symlink afterwards cannot redirect it. When the Trash holds 0 KiB to free, the step reports nothing to clear and does not ask. Any trashed folder that holds a `.git` entry at any depth (matched case-insensitively) or could not be fully searched stays in the Trash, and the run says so. Other items already moved to the Trash — including a trashed pnpm store, credential folder, or Docker data folder — are not recognized by their original paths and are removed if you confirm emptying the Trash.
+Emptying the Trash is one helper-owned exception to going through a cache-owning tool: it asks first (showing the count and size, defaulting to no) and uses the helper's own removal (`rm -rf`) from inside the verified Trash folder, so a path swapped for a symlink afterwards cannot redirect it. When the Trash holds 0 KiB to free, the step reports nothing to clear and does not ask. Any trashed folder that holds a `.git` entry at any depth (matched case-insensitively) or could not be fully searched stays in the Trash, and the run says so. Other items already moved to the Trash — including a trashed pnpm store, credential folder, or Docker data folder — are not recognized by their original paths and are removed if you confirm emptying the Trash.
+
+Pruning stale `~/.t3/scratch` entries (`t3-scratch`) is the other helper-owned exception: `~/.t3` stays on the never-touch list so no arbitrary command can touch `~/.t3` (threads, state, settings, or `~/.t3/worktrees`). Only the helper's own `t3-scratch` step operates inside the verified `~/.t3/scratch` directory, removing top-level entries only when every file inside is older than 7 days (`GROUNDWORK_T3_SCRATCH_MAX_AGE_DAYS`), no `.git` checkout inside is dirty, stashed, or has unpushed commits, no live process has an open file or `cwd` inside it (when `lsof` is available), and the entry is not a symlink. Symlinks inside `~/.t3/scratch` are never followed outside it. `~/.t3/worktrees` and `~/.claude/projects` are reported read-only and never deleted.
 
 A pnpm store is recognized by its usual paths, by its shape (a `v<major>` folder holding `files`), and by `pnpm store path`, which runs with downloads turned off. When pnpm is installed and that query fails, the run says so.
 
@@ -55,6 +57,7 @@ Cleanup never starts Docker. It acts only on a verified local endpoint and the d
 | Low free space | under 15% | Updates and builds start failing well before a disk is full. |
 | npm cache | over 3 GiB | A small cache saves real download time. |
 | Docker build cache | unused for 168 hours | A week keeps what active work reuses. |
+| `~/.t3/scratch` retention | older than 7 days | A week keeps recent scratch sessions available; dirty/unpushed Git work and in-use entries always stay. |
 | `~/.cache` breakdown | at least 5 GiB | Surfaces large subfolders under `~/.cache` without auto-pruning anything there. |
 | One cleanup command | 900 seconds | A large prune can take minutes. |
 | One read-only query | 60 seconds | These answer in seconds when healthy. |

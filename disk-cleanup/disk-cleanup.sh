@@ -99,6 +99,7 @@ dc_load_policy() {
   dc_override DC_SCAN_JOBS GROUNDWORK_DISK_SCAN_JOBS 1 16
   dc_override DC_PROMPT_DEADLINE_SECONDS GROUNDWORK_DISK_PROMPT_DEADLINE_SECONDS 1 3600
   dc_override DC_HEARTBEAT_SECONDS GROUNDWORK_DISK_HEARTBEAT_SECONDS 1 3600
+  dc_override DC_T3_SCRATCH_MAX_AGE_DAYS GROUNDWORK_T3_SCRATCH_MAX_AGE_DAYS 1 3650
 }
 
 # ---- Never-touch list ----------------------------------------------------------
@@ -1459,11 +1460,37 @@ dc_report_path() { # label path note
   printf '  %s: %s at %s. %s\n' "$1" "$(dc_format_kib "$dc_kib")" "$(dc_home_display "$2")" "${3:-}"
 }
 
+# Built-in footprint visibility for AI-agent workspaces and session history.
+# Read-only: never modifies or deletes worktrees or conversation transcripts.
+dc_report_agent_paths() {
+  local path
+  if [[ ! -L "$HOME/.t3" ]]; then
+    path="$HOME/.t3/worktrees"
+    if [[ ! -L "$path" && -d "$path" ]]; then
+      dc_report_path "T3 worktrees" "$path" \
+        "Review and remove finished worktrees yourself; cleanup never deletes worktrees."
+    fi
+    path="$HOME/.t3/scratch"
+    if [[ ! -L "$path" && -d "$path" ]]; then
+      dc_report_path "T3 scratch" "$path" \
+        "Stale entries older than ${DC_T3_SCRATCH_MAX_AGE_DAYS}d can be pruned by the t3-scratch step."
+    fi
+  fi
+  if [[ ! -L "$HOME/.claude" ]]; then
+    path="$HOME/.claude/projects"
+    if [[ ! -L "$path" && -d "$path" ]]; then
+      dc_report_path "Claude project sessions" "$path" \
+        "Conversation transcripts stay; review or prune old sessions yourself."
+    fi
+  fi
+}
+
 dc_report() {
   echo
   echo "Disk report"
   dc_report_free_space
   dc_report_folders
+  dc_report_agent_paths
   if declare -F dc_adapter_report_paths >/dev/null; then
     dc_adapter_report_paths || echo "  Some extra report lines could not be produced."
   fi
