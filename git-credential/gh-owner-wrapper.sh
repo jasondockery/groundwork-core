@@ -212,108 +212,321 @@ ssh_host_is_github() {
   [ "$resolved" = github.com ]
 }
 
-# Extract GitHub owner from a github.com URL (HTTPS, SSH URL, git://, or
-# SCP-like SSH, including offline SSH host aliases resolving to github.com).
-# Returns 1 for non-github.com or malformed URLs.
-owner_from_url() {
-  local LC_ALL=C u=$1 proto raw_host host rest owner
+# Classify a URL without conflating foreign hosts with malformed github.com /
+# api.github.com URLs. Sets url_kind and url_owner:
+#   github               - github.com or api.github.com URL with an extracted owner
+#   github_api_ownerless - ownerless https://api.github.com URL (e.g. /user, /rate_limit)
+#   github_api_template  - api.github.com URL with {owner}/:owner placeholder (use cwd)
+#   github_invalid       - github.com or api.github.com URL missing/invalid owner/repo
+#   foreign              - non-github.com host URL
+#   invalid              - unparseable or non-URL value
+url_kind=
+url_owner=
+classify_url() {
+  local LC_ALL=C u=$1 proto raw_host host base_host port path ep api_rest api_owner owner
+  url_kind=invalid
+  url_owner=
   case "$u" in
     *://*)
       proto=$(lower "${u%%://*}")
-      rest=${u#*://}
-      case "$rest" in */*) ;; *) return 1 ;; esac
-      raw_host=${rest%%/*}
-      rest=${rest#*/}
+      path=${u#*://}
+      case "$path" in
+        */*)
+          raw_host=${path%%/*}
+          path=${path#*/}
+          ;;
+        *)
+          raw_host=${path%%\?*}
+          raw_host=${raw_host%%#*}
+          path=
+          ;;
+      esac
       raw_host=${raw_host##*@}
+      [ -n "$raw_host" ] || return 0
+      host=$(lower "$raw_host")
+      base_host=${host%%:*}
       case "$proto" in
         https)
-          host=$(lower "$raw_host")
-          host=${host%:443}
-          [ "$host" = github.com ] || return 1
+          if [ "$host" = api.github.com ] || [ "$host" = api.github.com:443 ]; then
+            ep=${path#/}
+            ep=${ep%%\?*}
+            ep=${ep%%#*}
+            case "$ep" in
+              repos/*/*)
+                api_rest=${ep#repos/}
+                api_owner=${api_rest%%/*}
+                case "$api_owner" in
+                  '{owner}'|':owner') url_kind=github_api_template ;;
+                  '') url_kind=github_invalid ;;
+                  *) url_kind=github; url_owner=$api_owner ;;
+                esac
+                ;;
+              orgs/*)
+                api_rest=${ep#orgs/}
+                api_owner=${api_rest%%/*}
+                case "$api_owner" in
+                  '{org}'|':org') url_kind=github_api_template ;;
+                  '') url_kind=github_api_ownerless ;;
+                  *) url_kind=github; url_owner=$api_owner ;;
+                esac
+                ;;
+              users/*)
+                api_rest=${ep#users/}
+                api_owner=${api_rest%%/*}
+                case "$api_owner" in
+                  '{user}'|':user') url_kind=github_api_template ;;
+                  '') url_kind=github_api_ownerless ;;
+                  *) url_kind=github; url_owner=$api_owner ;;
+                esac
+                ;;
+              *)
+                url_kind=github_api_ownerless
+                ;;
+            esac
+            return 0
+          fi
+          if [ "$host" = github.com ] || [ "$host" = github.com:443 ]; then
+            path=${path%%\?*}
+            path=${path%%#*}
+            case "$path" in
+              */*)
+                owner=${path%%/*}
+                if [ -n "$owner" ] && [ -n "${path#*/}" ]; then
+                  url_kind=github
+                  url_owner=$owner
+                else
+                  url_kind=github_invalid
+                fi
+                ;;
+              *)
+                url_kind=github_invalid
+                ;;
+            esac
+            return 0
+          fi
+          if [ "$base_host" = github.com ] || [ "$base_host" = api.github.com ]; then
+            url_kind=github_invalid
+            return 0
+          fi
+          url_kind=foreign
+          return 0
           ;;
         ssh|git+ssh)
           case "$raw_host" in
             *:*)
-              case "${raw_host#*:}" in
-                ''|*[!0-9]*) return 1 ;;
-              esac
+              port=${raw_host#*:}
               raw_host=${raw_host%%:*}
+              host=$(lower "$raw_host")
+              case "$port" in
+                ''|*[!0-9]*)
+                  if [ "$host" = github.com ] || [ "$host" = api.github.com ]; then
+                    url_kind=github_invalid
+                  fi
+                  return 0
+                  ;;
+              esac
               ;;
           esac
-          host=$(lower "$raw_host")
-          if [ "$host" != github.com ]; then
-            ssh_host_is_github "$raw_host" || return 1
+          if [ "$host" = api.github.com ]; then
+            url_kind=github_invalid
+            return 0
           fi
+          if [ "$host" = github.com ] || ssh_host_is_github "$raw_host"; then
+            path=${path%%\?*}
+            path=${path%%#*}
+            case "$path" in
+              */*)
+                owner=${path%%/*}
+                if [ -n "$owner" ] && [ -n "${path#*/}" ]; then
+                  url_kind=github
+                  url_owner=$owner
+                else
+                  url_kind=github_invalid
+                fi
+                ;;
+              *)
+                url_kind=github_invalid
+                ;;
+            esac
+            return 0
+          fi
+          url_kind=foreign
+          return 0
           ;;
         git)
           case "$raw_host" in
             *:*)
-              case "${raw_host#*:}" in
-                ''|*[!0-9]*) return 1 ;;
-              esac
+              port=${raw_host#*:}
               raw_host=${raw_host%%:*}
+              host=$(lower "$raw_host")
+              case "$port" in
+                ''|*[!0-9]*)
+                  if [ "$host" = github.com ] || [ "$host" = api.github.com ]; then
+                    url_kind=github_invalid
+                  fi
+                  return 0
+                  ;;
+              esac
               ;;
           esac
-          host=$(lower "$raw_host")
-          [ "$host" = github.com ] || return 1
+          if [ "$host" = api.github.com ]; then
+            url_kind=github_invalid
+            return 0
+          fi
+          if [ "$host" = github.com ]; then
+            path=${path%%\?*}
+            path=${path%%#*}
+            case "$path" in
+              */*)
+                owner=${path%%/*}
+                if [ -n "$owner" ] && [ -n "${path#*/}" ]; then
+                  url_kind=github
+                  url_owner=$owner
+                else
+                  url_kind=github_invalid
+                fi
+                ;;
+              *)
+                url_kind=github_invalid
+                ;;
+            esac
+            return 0
+          fi
+          url_kind=foreign
+          return 0
           ;;
-        *) return 1 ;;
+        *)
+          if [ "$base_host" = github.com ] || [ "$base_host" = api.github.com ]; then
+            url_kind=github_invalid
+          else
+            url_kind=foreign
+          fi
+          return 0
+          ;;
       esac
       ;;
     *:*)
       raw_host=${u%%:*}
-      rest=${u#*:}
+      path=${u#*:}
       raw_host=${raw_host##*@}
+      [ -n "$raw_host" ] || return 0
       host=$(lower "$raw_host")
-      if [ "$host" != github.com ]; then
-        ssh_host_is_github "$raw_host" || return 1
+      if [ "$host" = api.github.com ]; then
+        url_kind=github_invalid
+        return 0
       fi
-      rest=${rest#/}
-      ;;
-    *) return 1 ;;
-  esac
-  case "$rest" in
-    */*)
-      owner=${rest%%/*}
-      [ -n "$owner" ] && [ -n "${rest#*/}" ] || return 1
-      printf '%s\n' "$owner"
+      if [ "$host" = github.com ] || ssh_host_is_github "$raw_host"; then
+        path=${path#/}
+        path=${path%%\?*}
+        path=${path%%#*}
+        case "$path" in
+          */*)
+            owner=${path%%/*}
+            if [ -n "$owner" ] && [ -n "${path#*/}" ]; then
+              url_kind=github
+              url_owner=$owner
+            else
+              url_kind=github_invalid
+            fi
+            ;;
+          *)
+            url_kind=github_invalid
+            ;;
+        esac
+        return 0
+      fi
+      url_kind=foreign
       return 0
       ;;
-    *) return 1 ;;
   esac
 }
 
-# Extract GitHub owner from a -R/--repo argument: [HOST/]OWNER/REPO or a
-# GitHub URL. Returns 1 for non-github.com hosts or unparseable values.
-owner_from_repo_arg() {
-  local LC_ALL=C v=$1 first rest owner
+trimmed=
+trim_ws() {
+  local LC_ALL=C v=$1
+  while :; do
+    case "$v" in
+      [[:space:]]*) v=${v#[[:space:]]} ;;
+      *) break ;;
+    esac
+  done
+  while :; do
+    case "$v" in
+      *[[:space:]]) v=${v%[[:space:]]} ;;
+      *) break ;;
+    esac
+  done
+  trimmed=$v
+}
+
+# Classify a single -R/--repo/GH_REPO item after trimming leading/trailing
+# ASCII whitespace. Sets item_kind (github | foreign | invalid) and item_owner.
+item_kind=
+item_owner=
+classify_repo_item() {
+  local LC_ALL=C v first host base_host rest owner repo
+  item_kind=invalid
+  item_owner=
+  trim_ws "$1"
+  v=$trimmed
   case "$v" in
-    ''|*[[:space:]]*) return 1 ;;
-    *://*|*:*)
-      owner_from_url "$v"
-      return $?
+    ''|*[[:space:]]*) return 0 ;;
+    *://*|*@*:*)
+      classify_url "$v"
+      case "$url_kind" in
+        github) item_kind=github; item_owner=$url_owner ;;
+        foreign) item_kind=foreign ;;
+        *) item_kind=invalid ;;
+      esac
+      return 0
       ;;
     */*/*/*)
-      return 1
+      return 0
       ;;
     */*/*)
       first=${v%%/*}
       rest=${v#*/}
-      [ "$(lower "$first")" = github.com ] || return 1
       owner=${rest%%/*}
-      [ -n "$owner" ] && [ -n "${rest#*/}" ] || return 1
-      printf '%s\n' "$owner"
+      repo=${rest#*/}
+      host=$(lower "$first")
+      base_host=${host%%:*}
+      if [ "$host" = github.com ] || [ "$host" = github.com:443 ]; then
+        if [ -n "$owner" ] && [ -n "$repo" ]; then
+          item_kind=github
+          item_owner=$owner
+        fi
+        return 0
+      fi
+      if [ "$base_host" = github.com ] || [ "$base_host" = api.github.com ]; then
+        return 0
+      fi
+      case "$first" in
+        ''|.*|:*|-*|*[!A-Za-z0-9.:-]*) return 0 ;;
+        *.*|*:*)
+          if [ -n "$owner" ] && [ -n "$repo" ]; then
+            item_kind=foreign
+          fi
+          ;;
+      esac
+      return 0
+      ;;
+    [Gg][Ii][Tt][Hh][Uu][Bb].[Cc][Oo][Mm]:*)
+      classify_url "$v"
+      case "$url_kind" in
+        github) item_kind=github; item_owner=$url_owner ;;
+        foreign) item_kind=foreign ;;
+        *) item_kind=invalid ;;
+      esac
       return 0
       ;;
     */*)
       owner=${v%%/*}
-      rest=${v#*/}
-      [ -n "$owner" ] && [ -n "$rest" ] || return 1
-      printf '%s\n' "$owner"
+      repo=${v#*/}
+      if [ -n "$owner" ] && [ -n "$repo" ]; then
+        item_kind=github
+        item_owner=$owner
+      fi
       return 0
-      ;;
-    *)
-      return 1
       ;;
   esac
 }
@@ -362,8 +575,11 @@ fi
 first_cmd=
 second_pos=
 third_pos=
-repo_arg=
 repo_seen=0
+repo_owner=
+repo_conflict=0
+repo_foreign=0
+repo_invalid=0
 host_arg=
 explicit_seen=0
 explicit_owner=
@@ -371,7 +587,52 @@ explicit_conflict=0
 explicit_foreign=0
 explicit_invalid=0
 explicit_me=0
+explicit_api_ownerless=0
 skip_kind=
+
+record_repo_item() {
+  local item=$1
+  classify_repo_item "$item"
+  case "$item_kind" in
+    github)
+      if [ -z "$item_owner" ] || ! valid_owner "$item_owner"; then
+        repo_invalid=1
+      elif [ -z "$repo_owner" ]; then
+        repo_owner=$item_owner
+      elif [ "$(lower "$repo_owner")" != "$(lower "$item_owner")" ]; then
+        repo_conflict=1
+      fi
+      ;;
+    foreign)
+      repo_foreign=1
+      ;;
+    *)
+      repo_invalid=1
+      ;;
+  esac
+}
+
+record_repo_flag() {
+  local rest=$1 item
+  repo_seen=1
+  if [ -z "$rest" ]; then
+    repo_invalid=1
+    return 0
+  fi
+  while :; do
+    case "$rest" in
+      *,*)
+        item=${rest%%,*}
+        rest=${rest#*,}
+        record_repo_item "$item"
+        ;;
+      *)
+        record_repo_item "$rest"
+        break
+        ;;
+    esac
+  done
+}
 
 record_explicit_foreign() {
   explicit_seen=1
@@ -428,20 +689,36 @@ record_owner_flag() {
   done
 }
 
-# Match a positional URL argument only when it has no whitespace. When
-# is_primary=1 (or another explicit target was already seen), a non-github.com
-# URL marks a non-GitHub target (pass through without falling back to origin,
-# or refuse when mixed with a github.com target in strict mode).
+# Match a positional URL argument only when it has no whitespace. github.com
+# and api.github.com URLs are never classified as foreign; a malformed
+# github.com URL (e.g. missing <owner>/<repo>) marks explicit_invalid so
+# strict mode fails closed rather than passing through to gh's active account.
 check_target_url() {
-  local cand=$1 is_primary=$2 url_owner
+  local cand=$1 is_primary=$2
   case "$cand" in
     ''|*[[:space:]]*) return 0 ;;
     *://*|*@*:*|[Gg][Ii][Tt][Hh][Uu][Bb].[Cc][Oo][Mm]:*)
-      if url_owner=$(owner_from_url "$cand"); then
-        record_explicit_owner "$url_owner"
-      elif [ "$is_primary" = 1 ] || [ "$explicit_seen" = 1 ]; then
-        record_explicit_foreign
-      fi
+      classify_url "$cand"
+      case "$url_kind" in
+        github)
+          record_explicit_owner "$url_owner"
+          ;;
+        github_invalid|github_api_ownerless|github_api_template)
+          explicit_seen=1
+          explicit_invalid=1
+          ;;
+        foreign)
+          if [ "$is_primary" = 1 ] || [ "$explicit_seen" = 1 ]; then
+            record_explicit_foreign
+          fi
+          ;;
+        *)
+          if [ "$is_primary" = 1 ] || [ "$explicit_seen" = 1 ]; then
+            explicit_seen=1
+            explicit_invalid=1
+          fi
+          ;;
+      esac
       ;;
   esac
 }
@@ -449,7 +726,7 @@ check_target_url() {
 for arg in "$@"; do
   if [ -n "$skip_kind" ]; then
     case "$skip_kind" in
-      repo) repo_arg=$arg ;;
+      repo) record_repo_flag "$arg" ;;
       host) host_arg=$arg ;;
       owner) record_owner_flag "$arg" ;;
     esac
@@ -465,16 +742,13 @@ for arg in "$@"; do
       skip_kind=repo
       ;;
     --repo=*)
-      repo_seen=1
-      repo_arg=${arg#--repo=}
+      record_repo_flag "${arg#--repo=}"
       ;;
     -R=*)
-      repo_seen=1
-      repo_arg=${arg#-R=}
+      record_repo_flag "${arg#-R=}"
       ;;
     -R*)
-      repo_seen=1
-      repo_arg=${arg#-R}
+      record_repo_flag "${arg#-R}"
       ;;
     --hostname)
       skip_kind=host
@@ -633,14 +907,27 @@ use_default() {
 # Extract explicit target owners from command-specific positional arguments.
 if [ "$first_cmd" = api ] && [ -n "$second_pos" ]; then
   ep=$second_pos
-  case "$(lower "$ep")" in
-    https://api.github.com/*) ep=${ep#*://*/} ;;
+  case "$ep" in
     *://*)
-      if url_owner=$(owner_from_url "$ep"); then
-        record_explicit_owner "$url_owner"
-      else
-        record_explicit_foreign
-      fi
+      classify_url "$ep"
+      case "$url_kind" in
+        github)
+          record_explicit_owner "$url_owner"
+          ;;
+        github_api_ownerless)
+          explicit_seen=1
+          explicit_api_ownerless=1
+          ;;
+        github_api_template)
+          ;;
+        github_invalid|invalid)
+          explicit_seen=1
+          explicit_invalid=1
+          ;;
+        foreign)
+          record_explicit_foreign
+          ;;
+      esac
       ep=
       ;;
   esac
@@ -652,7 +939,11 @@ if [ "$first_cmd" = api ] && [ -n "$second_pos" ]; then
       repos/*/*)
         api_rest=${ep#repos/}
         api_owner=${api_rest%%/*}
-        case "$api_owner" in ''|'{owner}'|':owner') ;; *) record_explicit_owner "$api_owner" ;; esac
+        case "$api_owner" in
+          '{owner}'|':owner') ;;
+          '') explicit_seen=1; explicit_invalid=1 ;;
+          *) record_explicit_owner "$api_owner" ;;
+        esac
         ;;
       orgs/*)
         api_rest=${ep#orgs/}
@@ -677,18 +968,14 @@ elif [ "$first_cmd" = repo ] && [ -n "$third_pos" ]; then
             *) record_explicit_owner "$third_pos" ;;
           esac
           ;;
-        create|new)
-          if repo_pos_owner=$(owner_from_repo_arg "$third_pos"); then
-            record_explicit_owner "$repo_pos_owner"
-          elif [ "${third_pos#*/}" != "$third_pos" ]; then
-            record_explicit_foreign
-          fi
-          ;;
-        view|clone|fork|edit|delete|archive|unarchive|sync|set-default)
-          if repo_pos_owner=$(owner_from_repo_arg "$third_pos"); then
-            record_explicit_owner "$repo_pos_owner"
-          elif [ "${third_pos#*/}" != "$third_pos" ]; then
-            record_explicit_foreign
+        create|new|view|clone|fork|edit|delete|archive|unarchive|sync|set-default)
+          if [ "${third_pos#*/}" != "$third_pos" ]; then
+            classify_repo_item "$third_pos"
+            case "$item_kind" in
+              github) record_explicit_owner "$item_owner" ;;
+              foreign) record_explicit_foreign ;;
+              *) explicit_seen=1; explicit_invalid=1 ;;
+            esac
           fi
           ;;
       esac
@@ -697,14 +984,64 @@ elif [ "$first_cmd" = repo ] && [ -n "$third_pos" ]; then
 fi
 
 # Precedence: -R/--repo > GH_REPO > explicit target in argv > (repo-scoped only) cwd origin.
+# Under strict=1, -R/GH_REPO never short-circuits past conflicting explicit argv targets.
+if [ "$repo_seen" = 0 ] && [ -n "${GH_REPO:-}" ]; then
+  record_repo_flag "$GH_REPO"
+fi
+
 owner=
 if [ "$repo_seen" = 1 ]; then
-  owner=$(owner_from_repo_arg "$repo_arg") || exec_real_gh "$@"
-elif [ -n "${GH_REPO:-}" ]; then
-  owner=$(owner_from_repo_arg "$GH_REPO") || exec_real_gh "$@"
+  any_foreign=0
+  any_github=0
+  [ "$repo_foreign" = 1 ] && any_foreign=1
+  [ -n "$repo_owner" ] || [ "$repo_conflict" = 1 ] || [ "$repo_invalid" = 1 ] && any_github=1
+  if [ "$explicit_seen" = 1 ]; then
+    [ "$explicit_foreign" = 1 ] && any_foreign=1
+    [ -n "$explicit_owner" ] || [ "$explicit_conflict" = 1 ] || [ "$explicit_me" = 1 ] || [ "$explicit_api_ownerless" = 1 ] || [ "$explicit_invalid" = 1 ] && any_github=1
+  fi
+
+  if [ "$any_foreign" = 1 ] && [ "$any_github" = 1 ]; then
+    load_default
+    if [ "$strict" = 1 ]; then
+      refuse "explicit targets mix GitHub and non-GitHub hosts; fix: run one command per host, or pass -R OWNER/REPO"
+    fi
+    if [ "$repo_foreign" = 1 ] || [ "$repo_invalid" = 1 ] || [ "$repo_conflict" = 1 ]; then
+      exec_real_gh "$@"
+    fi
+  elif [ "$any_foreign" = 1 ]; then
+    # Purely non-github.com target(s): never inject a github.com token.
+    exec_real_gh "$@"
+  fi
+
+  if [ "$repo_invalid" = 1 ] || { [ "$explicit_seen" = 1 ] && [ "$explicit_invalid" = 1 ]; }; then
+    load_default
+    if [ "$strict" = 1 ]; then
+      refuse "target names an invalid GitHub owner; fix: check the owner name or pass -R OWNER/REPO"
+    fi
+    if [ "$repo_invalid" = 1 ]; then
+      exec_real_gh "$@"
+    fi
+  fi
+
+  if [ "$repo_conflict" = 1 ] \
+     || { [ "$explicit_seen" = 1 ] && { [ "$explicit_conflict" = 1 ] \
+          || [ "$explicit_me" = 1 ] \
+          || [ "$explicit_api_ownerless" = 1 ] \
+          || { [ -n "$repo_owner" ] && [ -n "$explicit_owner" ] && [ "$(lower "$repo_owner")" != "$(lower "$explicit_owner")" ]; }; }; }; then
+    load_default
+    if [ "$strict" = 1 ]; then
+      refuse "explicit targets name more than one GitHub owner; fix: run one command per owner, or pass -R OWNER/REPO"
+    fi
+    if [ "$repo_conflict" = 1 ]; then
+      exec_real_gh "$@"
+    fi
+  fi
+
+  [ -n "$repo_owner" ] || exec_real_gh "$@"
+  owner=$repo_owner
 elif [ "$explicit_seen" = 1 ]; then
   if [ "$explicit_foreign" = 1 ]; then
-    if [ -n "$explicit_owner" ] || [ "$explicit_conflict" = 1 ] || [ "$explicit_me" = 1 ] || [ "$explicit_invalid" = 1 ]; then
+    if [ -n "$explicit_owner" ] || [ "$explicit_conflict" = 1 ] || [ "$explicit_me" = 1 ] || [ "$explicit_api_ownerless" = 1 ] || [ "$explicit_invalid" = 1 ]; then
       load_default
       [ "$strict" = 1 ] || exec_real_gh "$@"
       refuse "explicit targets mix GitHub and non-GitHub hosts; fix: run one command per host, or pass -R OWNER/REPO"
@@ -717,12 +1054,12 @@ elif [ "$explicit_seen" = 1 ]; then
     [ "$strict" = 1 ] || exec_real_gh "$@"
     refuse "explicit target names an invalid GitHub owner; fix: check the owner name or pass -R OWNER/REPO"
   fi
-  if [ "$explicit_conflict" = 1 ] || { [ "$explicit_me" = 1 ] && [ -n "$explicit_owner" ]; }; then
+  if [ "$explicit_conflict" = 1 ] || { { [ "$explicit_me" = 1 ] || [ "$explicit_api_ownerless" = 1 ]; } && [ -n "$explicit_owner" ]; }; then
     load_default
     [ "$strict" = 1 ] || exec_real_gh "$@"
     refuse "explicit targets name more than one GitHub owner; fix: run one command per owner, or pass -R OWNER/REPO"
   fi
-  if [ "$explicit_me" = 1 ]; then
+  if [ "$explicit_me" = 1 ] || [ "$explicit_api_ownerless" = 1 ]; then
     use_default "$@"
   fi
   [ -n "$explicit_owner" ] || exec_real_gh "$@"
@@ -740,7 +1077,16 @@ else
   # No origin (or not in a repository): ownerless. A non-github.com origin is
   # another host's business: pass through.
   origin_url=$(git remote get-url origin 2>/dev/null) || use_default "$@"
-  owner=$(owner_from_url "$origin_url") || exec_real_gh "$@"
+  classify_url "$origin_url"
+  case "$url_kind" in
+    github) owner=$url_owner ;;
+    foreign) exec_real_gh "$@" ;;
+    *)
+      load_default
+      [ "$strict" = 1 ] || exec_real_gh "$@"
+      refuse "origin remote names an invalid GitHub repository URL; fix: check git remote get-url origin or pass -R OWNER/REPO"
+      ;;
+  esac
 fi
 
 if ! valid_owner "$owner"; then

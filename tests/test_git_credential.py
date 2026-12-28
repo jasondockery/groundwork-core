@@ -1504,6 +1504,111 @@ class GitCredentialTest(unittest.TestCase):
         ):
             self.assert_passthrough(args, cwd=self.work)
 
+    def test_strict_repo_flag_and_github_url_classification(self):
+        self.map_(default="personal-user")
+
+        # Whitespace-padded -R and GH_REPO trim ASCII whitespace and route properly.
+        self.assert_token(["pr", "list", "-R", " work-org/repo "], "tok-work-user", cwd=self.oss)
+        self.assert_token(["pr", "list", "-R", " oss-org/repo "], "tok-personal-user", cwd=self.work)
+        self.assert_token(["pr", "list"], "tok-work-user", cwd=self.oss, GH_REPO=" work-org/repo ")
+        self.assert_token(["pr", "list", "-R", "github.com:443/work-org/app"], "tok-work-user", cwd=self.oss)
+
+        # Empty GH_REPO="" is treated as unset (falls back to cwd origin or default).
+        self.assert_token(["pr", "list"], "tok-work-user", cwd=self.work, GH_REPO="")
+        self.assert_token(["search", "prs", "fix"], "tok-personal-user", cwd=self.work, GH_REPO="")
+
+        # Empty or whitespace-only -R and whitespace-only GH_REPO fail closed under strict=1.
+        for args in (
+            ["pr", "list", "-R", ""],
+            ["pr", "list", "--repo="],
+            ["pr", "list", "-R="],
+            ["pr", "list", "-R", "   "],
+            ["pr", "list", "--repo", "   "],
+            ["pr", "list", "-R", "oss-org/a b"],
+            ["pr", "list", "-R", "foo"],
+            ["pr", "list", "-R", "a/b/c/d"],
+            ["pr", "list", "-R", "foo/bar/baz"],
+            ["search", "prs", "-R", "github.com/oss-org/a,bad_name"],
+            ["search", "prs", "-R", "oss-org/a,"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+        self.assert_refused(["pr", "list"], "invalid GitHub owner", cwd=self.work, GH_REPO="   ")
+
+        # Comma-separated and repeated -R with matching owners route cleanly.
+        self.assert_token(["search", "prs", "-R", "oss-org/a,oss-org/b"], "tok-personal-user", cwd=self.work)
+        self.assert_token(["search", "prs", "-R", "work-org/a,WORK-ORG/b"], "tok-work-user", cwd=self.oss)
+        self.assert_token(["pr", "list", "-R", "oss-org/a", "-R", "oss-org/b"], "tok-personal-user", cwd=self.work)
+        self.assert_token(["search", "prs", "test", "--owner", "work-org", "-R", "work-org/a"],
+                          "tok-work-user", cwd=self.oss)
+
+        # Conflicting comma-separated, repeated, or mixed -R + explicit targets fail closed under strict=1.
+        for args in (
+            ["search", "prs", "-R", "oss-org/a,work-org/b"],
+            ["pr", "list", "-R", "oss-org/a", "-R", "work-org/b"],
+            ["search", "prs", "test", "--owner", "work-org", "-R", "oss-org/a"],
+            ["search", "prs", "test", "--owner", "@me", "-R", "oss-org/a"],
+            ["pr", "view", "-R", "oss-org/a", "https://github.com/work-org/b/pull/1"],
+        ):
+            self.assert_refused(args, "more than one GitHub owner", cwd=self.work)
+
+        # Mixing foreign hosts with github.com targets in -R or positional args fails closed under strict=1.
+        for args in (
+            ["pr", "list", "-R", "work-org/b", "-R", "ghe.example.com/x/y"],
+            ["pr", "view", "-R", "ghe.example.com/x/y", "https://github.com/oss-org/a/pull/1"],
+            ["pr", "view", "-R", "oss-org/a", "https://acme.ghe.com/x/y/pull/1"],
+        ):
+            self.assert_refused(args, "mix GitHub and non-GitHub hosts", cwd=self.work)
+
+        # Purely foreign targets still pass through without a github.com token.
+        self.assert_passthrough(["pr", "view", "-R", "ghe.example.com/x/y",
+                                 "https://acme.ghe.com/x/y/pull/1"], cwd=self.work)
+
+        # github.com URLs lacking <owner>/<repo> are never treated as foreign; fail closed under strict=1.
+        for args in (
+            ["pr", "view", "https://github.com/oss-org"],
+            ["pr", "view", "https://github.com/"],
+            ["pr", "view", "https://github.com/oss-org/"],
+            ["pr", "view", "https://github.com:443/oss-org"],
+            ["pr", "view", "git@github.com:oss-org"],
+            ["api", "https://api.github.com/repos/bad_name/r"],
+            ["api", "https://github.com/oss-org"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+
+        # api.github.com URLs (with or without :443 or path) route properly and never pass through as foreign.
+        for args in (
+            ["api", "https://api.github.com"],
+            ["api", "https://api.github.com/"],
+            ["api", "https://api.github.com/user"],
+            ["api", "https://api.github.com:443/rate_limit"],
+        ):
+            self.assert_token(args, "tok-personal-user", cwd=self.work)
+        for args in (
+            ["api", "https://api.github.com:443/repos/work-org/r"],
+            ["api", "https://api.github.com/orgs/work-org/repos"],
+            ["api", "https://api.github.com/users/work-org"],
+        ):
+            self.assert_token(args, "tok-work-user", cwd=self.oss)
+        self.assert_token(["api", "https://api.github.com/repos/{owner}/{repo}/pulls"],
+                          "tok-work-user", cwd=self.work)
+
+        # Legacy mode (ghaccount.default unset) preserves passthrough for empty/invalid/conflicting -R
+        # and malformed github.com / ownerless api.github.com URLs.
+        self.git("config", "--file", self.owned, "--unset", "ghaccount.default")
+        for args in (
+            ["pr", "list", "-R", ""],
+            ["pr", "list", "--repo="],
+            ["search", "prs", "-R", "oss-org/a,work-org/b"],
+            ["search", "prs", "-R", "github.com/oss-org/a,bad_name"],
+            ["pr", "list", "-R", "oss-org/a", "-R", "work-org/b"],
+            ["pr", "list", "-R", "work-org/b", "-R", "ghe.example.com/x/y"],
+            ["pr", "view", "https://github.com/oss-org"],
+            ["pr", "view", "https://github.com/"],
+            ["api", "https://api.github.com"],
+            ["api", "https://api.github.com:443/rate_limit"],
+        ):
+            self.assert_passthrough(args, cwd=self.work)
+
     def test_helper_redacts_invalid_account_value_on_stderr(self):
         self.map_(default="personal-user")
         secret_pat = "ghp_secret123"
