@@ -1765,7 +1765,6 @@ class GitCredentialTest(unittest.TestCase):
             ["pr", "view", "github.com:443/oss-org"],
             ["pr", "list", "-R", "www.github.com:443/oss-org"],
             ["pr", "view", "www.github.com:443/oss-org"],
-            ["pr", "list", "-R", "git@github.com:443/oss-org"],
         ):
             self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
         # Valid leading-digit owner in SCP URL still routes cleanly.
@@ -1794,6 +1793,170 @@ class GitCredentialTest(unittest.TestCase):
             (["api", "repos/{owner}/{repo}/pulls"], local_origin, {}),
             (["pr", "list", "-R", "github.com:443/oss-org"], self.work, {}),
             (["pr", "view", "github.com:443/oss-org"], self.work, {}),
+        ):
+            self.assert_passthrough(args, cwd=cwd, **extra)
+
+    def test_host_validation_ssh_github_and_scp_numeric_owner(self):
+        self.map_(default="personal-user")
+
+        # 1. Reject @, /, and malformed characters in GH_HOST, --hostname, and -R HOST/OWNER/REPO.
+        for bad_host in (
+            "evil.com/@api.github.com",
+            "evil.com:443/@api.github.com",
+            "evil.com/@API.GITHUB.COM",
+            "user@github.com",
+            "github.com:",
+        ):
+            self.assert_refused(["api", "/user"], "invalid host in GH_HOST/--hostname",
+                                cwd=self.work, GH_HOST=bad_host)
+            self.assert_refused(["api", "--hostname", bad_host, "/user"],
+                                "invalid host in GH_HOST/--hostname", cwd=self.work)
+            self.assert_refused(["pr", "list", f"--hostname={bad_host}"],
+                                "invalid host in GH_HOST/--hostname", cwd=self.work)
+
+        # Malformed non-GitHub hosts fail closed under strict=1.
+        for bad_other in ("evil.com/path", "bad host", "evil.com:abc"):
+            self.assert_refused(["pr", "list"], "invalid host in GH_HOST/--hostname",
+                                cwd=self.work, GH_HOST=bad_other)
+
+        # -R / GH_REPO / positional HOST/OWNER/REPO with @ in HOST fails closed under strict=1.
+        for args in (
+            ["pr", "list", "-R", "user@github.com/work-org/app"],
+            ["repo", "view", "user@github.com/work-org/app"],
+            ["pr", "list", "-R", "github.com:/work-org/app"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+        self.assert_refused(["pr", "list"], "invalid GitHub owner",
+                            cwd=self.work, GH_REPO="user@github.com/work-org/app")
+
+        # 2. Direct ssh.github.com and ssh -G *.github.com alias resolution.
+        ssh_gh_scp = self.repo("ssh-gh-scp", "git@ssh.github.com:work-org/app.git")
+        ssh_gh_443 = self.repo("ssh-gh-443", "ssh://git@ssh.github.com:443/work-org/app.git")
+        ssh_gh_22 = self.repo("ssh-gh-22", "git+ssh://git@ssh.github.com:22/oss-org/proj.git")
+        ssh_gh_def = self.repo("ssh-gh-def", "ssh://git@ssh.github.com/work-org/app.git")
+        for repo_dir, tok in (
+            (ssh_gh_scp, "tok-work-user"),
+            (ssh_gh_443, "tok-work-user"),
+            (ssh_gh_22, "tok-personal-user"),
+            (ssh_gh_def, "tok-work-user"),
+        ):
+            self.assert_token(["pr", "list"], tok, cwd=repo_dir)
+        for args, tok in (
+            (["pr", "list", "-R", "git@ssh.github.com:work-org/app.git"], "tok-work-user"),
+            (["pr", "list", "-R", "ssh://git@ssh.github.com:443/work-org/app.git"], "tok-work-user"),
+            (["pr", "list", "-R", "git+ssh://git@ssh.github.com/oss-org/proj.git"], "tok-personal-user"),
+            (["repo", "view", "git@ssh.github.com:work-org/app.git"], "tok-work-user"),
+        ):
+            self.assert_token(args, tok, cwd=self.oss)
+
+        # Unsupported port, incomplete path, https://, -R host, or GH_HOST on ssh.github.com fail closed.
+        for args in (
+            ["pr", "list", "-R", "ssh://git@ssh.github.com:2222/work-org/app.git"],
+            ["pr", "list", "-R", "git@ssh.github.com:work-org"],
+            ["pr", "view", "https://ssh.github.com/work-org/app"],
+            ["pr", "list", "-R", "ssh.github.com/work-org/app"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+        self.assert_refused(["pr", "list"], "unsupported GitHub host",
+                            cwd=self.work, GH_HOST="ssh.github.com")
+
+        # ssh -G alias resolution: ssh.github.com -> GitHub SSH; gist.github.com -> github_invalid; gitlab.com -> foreign.
+        ssh_cfg = self.t / "ssh_config_r2d"
+        ssh_cfg.write_text(
+            "Host gh-443\n"
+            "  HostName ssh.github.com\n"
+            "  Port 443\n"
+            "  User git\n\n"
+            "Host gh-gist\n"
+            "  HostName gist.github.com\n"
+            "  User git\n\n"
+            "Host gl-work\n"
+            "  HostName gitlab.com\n"
+            "  User git\n"
+        )
+        real_ssh = shutil.which("ssh")
+        self.assertIsNotNone(real_ssh, "ssh must be installed for ssh -G alias test")
+        ssh_bin = self.t / "ssh-bin-r2d"
+        ssh_bin.mkdir()
+        fake_ssh = ssh_bin / "ssh"
+        fake_ssh.write_text(f'#!/bin/sh\nexec "{real_ssh}" -F "{ssh_cfg}" "$@"\n')
+        fake_ssh.chmod(0o755)
+        ssh_path = f"{self.wrap_dir}:{ssh_bin}:{self.env['PATH']}"
+
+        alias_443 = self.repo("alias-443", "git@gh-443:work-org/app.git")
+        alias_443_url = self.repo("alias-443-url", "ssh://git@gh-443/oss-org/proj.git")
+        alias_443_bad = self.repo("alias-443-bad", "git@gh-443:work-org")
+        alias_gist = self.repo("alias-gist", "git@gh-gist:work-org/12345.git")
+        alias_gist_url = self.repo("alias-gist-url", "ssh://git@gh-gist/work-org/12345.git")
+        alias_gl = self.repo("alias-gl", "git@gl-work:work-org/app.git")
+
+        self.assert_token(["pr", "list"], "tok-work-user", cwd=alias_443, PATH=ssh_path)
+        self.assert_token(["pr", "list"], "tok-personal-user", cwd=alias_443_url, PATH=ssh_path)
+        self.assert_token(["pr", "list", "-R", "git@gh-443:work-org/app.git"],
+                          "tok-work-user", cwd=self.oss, PATH=ssh_path)
+        self.assert_refused(["pr", "list"], "invalid GitHub repository URL",
+                            cwd=alias_443_bad, PATH=ssh_path)
+        self.assert_refused(["pr", "list"], "invalid GitHub repository URL",
+                            cwd=alias_gist, PATH=ssh_path)
+        self.assert_refused(["pr", "list"], "invalid GitHub repository URL",
+                            cwd=alias_gist_url, PATH=ssh_path)
+        self.assert_refused(["pr", "list", "-R", "git@gh-gist:work-org/12345.git"],
+                            "invalid GitHub owner", cwd=self.work, PATH=ssh_path)
+        self.assert_passthrough(["pr", "list"], cwd=alias_gl, PATH=ssh_path)
+
+        # 3. SCP user@host:<digits>/<repo> parses <digits> as owner, never <port>;
+        #    3-segment git@github.com:443/work-org/repo.git is github_invalid.
+        scp_42 = self.repo("scp-42", "git@github.com:42/repo.git")
+        scp_443 = self.repo("scp-443", "git@github.com:443/repo.git")
+        scp_ssh_42 = self.repo("scp-ssh-42", "git@ssh.github.com:42/repo.git")
+        scp_3seg = self.repo("scp-3seg", "git@github.com:443/work-org/repo.git")
+        for repo_dir in (scp_42, scp_443, scp_ssh_42):
+            self.assert_token(["pr", "list"], "tok-personal-user", cwd=repo_dir)
+        for args in (
+            ["pr", "list", "-R", "git@github.com:42/repo.git"],
+            ["pr", "list", "-R", "git@github.com:443/repo.git"],
+            ["pr", "list", "-R", "git@ssh.github.com:42/repo.git"],
+            ["repo", "view", "git@github.com:42/repo.git"],
+            ["repo", "view", "git@github.com:443/repo.git"],
+        ):
+            self.assert_token(args, "tok-personal-user", cwd=self.work)
+
+        self.assert_refused(["pr", "list"], "invalid GitHub repository URL", cwd=scp_3seg)
+        for args in (
+            ["pr", "list", "-R", "git@github.com:443/work-org/repo.git"],
+            ["pr", "list", "-R", "git@github.com:443/work-org/repo"],
+            ["pr", "list", "-R", "git@ssh.github.com:443/work-org/repo.git"],
+            ["repo", "view", "git@github.com:443/work-org/repo.git"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+
+        # Bare host:<port>/<owner>/<repo> (no @) still parses :443 as port.
+        self.assert_token(["pr", "list", "-R", "github.com:443/oss-org/proj"],
+                          "tok-personal-user", cwd=self.work)
+        self.assert_token(["pr", "list", "-R", "github.com:443/work-org/app"],
+                          "tok-work-user", cwd=self.oss)
+        self.assert_refused(["pr", "list", "-R", "github.com:443/oss-org"],
+                            "invalid GitHub owner", cwd=self.work)
+        self.assert_refused(["pr", "list", "-R", "github.com:8443/work-org/app"],
+                            "invalid GitHub owner", cwd=self.work)
+
+        # Under strict=0 (ghaccount.default unset):
+        # - Malformed GH_HOST/--hostname containing github.com STILL fails closed (never injects GH_TOKEN).
+        # - Malformed non-GitHub GH_HOST, -R user@github.com/..., gist alias, and 3-segment SCP pass through cleanly.
+        self.git("config", "--file", self.owned, "--unset", "ghaccount.default")
+        for bad_host in ("evil.com/@api.github.com", "evil.com:443/@api.github.com", "user@github.com"):
+            self.assert_refused(["api", "/user"], "invalid host in GH_HOST/--hostname",
+                                cwd=self.work, GH_HOST=bad_host)
+            self.assert_refused(["api", "--hostname", bad_host, "/user"],
+                                "invalid host in GH_HOST/--hostname", cwd=self.work)
+        for args, cwd, extra in (
+            (["pr", "list"], self.work, {"GH_HOST": "evil.com/path"}),
+            (["pr", "list", "-R", "user@github.com/work-org/app"], self.work, {}),
+            (["pr", "list"], alias_gist, {"PATH": ssh_path}),
+            (["pr", "list", "-R", "git@gh-gist:work-org/12345.git"], self.work, {"PATH": ssh_path}),
+            (["pr", "list"], scp_3seg, {}),
+            (["pr", "list", "-R", "git@github.com:443/work-org/repo.git"], self.work, {}),
+            (["pr", "list", "-R", "git@github.com:42/repo.git"], self.work, {}),
         ):
             self.assert_passthrough(args, cwd=cwd, **extra)
 
