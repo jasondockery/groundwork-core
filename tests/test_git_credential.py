@@ -1630,6 +1630,173 @@ class GitCredentialTest(unittest.TestCase):
         self.assertIn("git config --global ghaccount.work-org <account>", r.stderr)
         self.assertNotIn(secret_pat, r.stdout + r.stderr)
 
+    def test_url_query_fragment_subdomains_foreign_api_and_port_without_repo(self):
+        self.map_(default="personal-user")
+        gitlab = self.repo("gitlab-api", "https://gitlab.com/corp/proj.git")
+        local_origin = self.repo("local-origin-api", "/var/tmp/local-bare.git")
+
+        # 1. Strip #fragment and ?query BEFORE splitting host/path in classify_url.
+        for args in (
+            ["api", "https://api.github.com?q=a/b"],
+            ["api", "https://api.github.com#a/b"],
+            ["api", "https://api.github.com:443?q=a/b#c/d"],
+            ["api", "https://user@api.github.com?x=a@b:1/2"],
+        ):
+            self.assert_token(args, "tok-personal-user", cwd=self.work)
+        for args in (
+            ["pr", "view", "https://github.com?x=a/b"],
+            ["pr", "view", "https://github.com#x/y"],
+            ["pr", "view", "https://www.github.com?x=a/b"],
+            ["pr", "list", "-R", "https://github.com?x=a/b"],
+            ["pr", "list", "-R", "https://github.com#x/y"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+
+        # 2. Recognize ALL *.github.com hosts (go-gh auth.NormalizeHostname parity).
+        # www.github.com and github.com:443 in -R / GH_REPO / URLs:
+        for args, tok in (
+            (["pr", "list", "-R", "www.github.com/work-org/app"], "tok-work-user"),
+            (["pr", "list", "-R", "www.github.com:443/work-org/app"], "tok-work-user"),
+            (["pr", "list", "-R", "www.github.com/oss-org/proj"], "tok-personal-user"),
+            (["pr", "view", "https://www.github.com/work-org/app/pull/1"], "tok-work-user"),
+            (["pr", "view", "https://www.github.com:443/oss-org/proj/pull/1"], "tok-personal-user"),
+            (["repo", "view", "www.github.com/work-org/app"], "tok-work-user"),
+        ):
+            self.assert_token(args, tok, cwd=self.oss)
+        self.assert_token(["pr", "list"], "tok-work-user", cwd=self.oss,
+                          GH_REPO="www.github.com/work-org/app")
+        for args in (
+            ["pr", "view", "https://www.github.com/oss-org"],
+            ["pr", "list", "-R", "www.github.com/bad_name/proj"],
+            ["pr", "list", "-R", "www.github.com:8443/work-org/app"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+
+        # uploads.github.com URLs: /repos/<owner>/<repo>... extracts owner; other paths fail closed.
+        self.assert_token(["api", "https://uploads.github.com/repos/work-org/app/releases/1/assets"],
+                          "tok-work-user", cwd=self.oss)
+        self.assert_token(["api", "https://uploads.github.com:443/repos/oss-org/proj/releases/1/assets"],
+                          "tok-personal-user", cwd=self.work)
+        self.assert_token(["api", "https://uploads.github.com/repos/{owner}/{repo}/releases/1/assets"],
+                          "tok-work-user", cwd=self.work)
+        for args in (
+            ["api", "https://uploads.github.com/repos/work-org"],
+            ["api", "https://uploads.github.com/repos/work-org/"],
+            ["api", "https://uploads.github.com/repos/bad_name/app"],
+            ["api", "https://uploads.github.com/user"],
+            ["api", "https://uploads.github.com/"],
+            ["api", "https://uploads.github.com/orgs/work-org"],
+            ["api", "https://uploads.github.com/users/work-org"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+
+        # Other *.github.com URLs and -R items fail closed under strict=1 (never foreign).
+        for args in (
+            ["pr", "view", "https://gist.github.com/oss-org/12345"],
+            ["pr", "view", "https://codeload.github.com/oss-org/proj/zip/main"],
+            ["pr", "list", "-R", "gist.github.com/oss-org/proj"],
+            ["pr", "list", "-R", "codeload.github.com/oss-org/proj"],
+            ["pr", "list", "-R", "api.github.com/oss-org/proj"],
+            ["pr", "list", "-R", "uploads.github.com/oss-org/proj"],
+            ["pr", "list", "-R", "https://gist.github.com/oss-org/12345"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+
+        # --hostname / GH_HOST for api.github.com and other *.github.com hosts:
+        self.assert_token(["api", "--hostname", "api.github.com", "/repos/work-org/app"],
+                          "tok-work-user", cwd=self.oss)
+        self.assert_token(["api", "--hostname", "API.GITHUB.COM:443", "/user"],
+                          "tok-personal-user", cwd=self.t)
+        self.assert_token(["pr", "list", "-R", "oss-org/proj"],
+                          "tok-personal-user", cwd=self.work, GH_HOST="api.github.com")
+        self.assert_token(["pr", "list"], "tok-work-user", cwd=self.work, GH_HOST="github.com:443")
+        # Unambiguous explicit owners on uploads.github.com and www.github.com:
+        self.assert_token(["api", "--hostname", "uploads.github.com", "repos/work-org/app/releases/1/assets"],
+                          "tok-work-user", cwd=self.oss)
+        self.assert_token(["api", "repos/oss-org/proj/releases/1/assets"],
+                          "tok-personal-user", cwd=self.work, GH_HOST="uploads.github.com")
+        self.assert_token(["pr", "list", "--hostname", "www.github.com", "-R", "work-org/app"],
+                          "tok-work-user", cwd=self.oss)
+        self.assert_token(["repo", "view", "oss-org/proj"],
+                          "tok-personal-user", cwd=self.work, GH_HOST="www.github.com")
+        # Ambiguous/unsupported *.github.com in --hostname / GH_HOST fail closed under strict=1:
+        for args, extra in (
+            (["api", "--hostname", "uploads.github.com", "/user"], {}),
+            (["api", "--hostname", "uploads.github.com", "/orgs/work-org"], {}),
+            (["api", "--hostname", "uploads.github.com", "repos/work-org"], {}),
+            (["pr", "list", "--hostname", "uploads.github.com", "-R", "work-org/app"], {}),
+            (["pr", "list", "--hostname", "www.github.com"], {}),
+            (["search", "prs", "fix"], {"GH_HOST": "www.github.com"}),
+            (["search", "prs", "--owner", "@me"], {"GH_HOST": "www.github.com"}),
+            (["gist", "list"], {"GH_HOST": "gist.github.com"}),
+            (["api", "--hostname", "gist.github.com", "/gists"], {}),
+            (["pr", "list"], {"GH_HOST": "codeload.github.com"}),
+            (["pr", "list"], {"GH_HOST": "github.com:8443"}),
+        ):
+            res, rec = self.wgh(*args, cwd=self.work, **extra)
+            self.assertEqual(res.returncode, 4, (args, extra, res.stderr))
+            self.assertEqual(rec, {}, f"real gh ran for {args} {extra}")
+
+        # 3. Relative `gh api` endpoints inside a repo with foreign or invalid origin.
+        for repo_dir in (gitlab, local_origin):
+            for args in (
+                ["api", "user"],
+                ["api", "/rate_limit"],
+                ["api", "graphql", "-f", "query={ viewer { login } }"],
+            ):
+                self.assert_token(args, "tok-personal-user", cwd=repo_dir)
+            for args in (
+                ["api", "repos/{owner}/{repo}/pulls"],
+                ["api", "repos/:owner/:repo/issues"],
+                ["api", "https://api.github.com/repos/{owner}/{repo}/pulls"],
+            ):
+                res, rec = self.wgh(*args, cwd=repo_dir)
+                self.assertEqual(res.returncode, 4, (repo_dir, args, res.stderr))
+                self.assertEqual(rec, {}, f"real gh ran for {repo_dir} {args}")
+        # Explicit foreign host on `gh api` still passes through inside gitlab repo.
+        self.assert_passthrough(["api", "--hostname", "acme.ghe.com", "user"], cwd=gitlab)
+        self.assert_passthrough(["api", "user"], cwd=gitlab, GH_HOST="acme.ghe.com")
+        self.assert_passthrough(["api", "https://acme.ghe.com/api/v3/user"], cwd=gitlab)
+        self.assert_passthrough(["pr", "list"], cwd=gitlab)
+
+        # 4. github.com:<port>/<owner> without /<repo> must not parse <port> as owner.
+        for args in (
+            ["pr", "list", "-R", "github.com:443/oss-org"],
+            ["pr", "view", "github.com:443/oss-org"],
+            ["pr", "list", "-R", "www.github.com:443/oss-org"],
+            ["pr", "view", "www.github.com:443/oss-org"],
+            ["pr", "list", "-R", "git@github.com:443/oss-org"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+        # Valid leading-digit owner in SCP URL still routes cleanly.
+        self.assert_token(["pr", "list", "-R", "git@github.com:1password/op.git"],
+                          "tok-personal-user", cwd=self.work)
+
+        # Legacy mode (strict=0, ghaccount.default unset): all of the above pass through cleanly.
+        self.git("config", "--file", self.owned, "--unset", "ghaccount.default")
+        for args, cwd, extra in (
+            (["api", "https://api.github.com?q=a/b"], self.work, {}),
+            (["api", "https://api.github.com#a/b"], self.work, {}),
+            (["pr", "view", "https://github.com?x=a/b"], self.work, {}),
+            (["pr", "list", "-R", "https://github.com?x=a/b"], self.work, {}),
+            (["pr", "view", "https://www.github.com/oss-org"], self.work, {}),
+            (["api", "https://uploads.github.com/user"], self.work, {}),
+            (["pr", "view", "https://gist.github.com/oss-org/12345"], self.work, {}),
+            (["pr", "list", "-R", "gist.github.com/oss-org/proj"], self.work, {}),
+            (["pr", "list", "--hostname", "www.github.com"], self.work, {}),
+            (["api", "--hostname", "uploads.github.com", "/user"], self.work, {}),
+            (["gist", "list"], self.work, {"GH_HOST": "gist.github.com"}),
+            (["api", "user"], gitlab, {}),
+            (["api", "/rate_limit"], gitlab, {}),
+            (["api", "graphql"], gitlab, {}),
+            (["api", "repos/{owner}/{repo}/pulls"], gitlab, {}),
+            (["api", "user"], local_origin, {}),
+            (["api", "repos/{owner}/{repo}/pulls"], local_origin, {}),
+            (["pr", "list", "-R", "github.com:443/oss-org"], self.work, {}),
+            (["pr", "view", "github.com:443/oss-org"], self.work, {}),
+        ):
+            self.assert_passthrough(args, cwd=cwd, **extra)
+
 
 if __name__ == "__main__":
     unittest.main()
