@@ -1441,6 +1441,90 @@ class GitCredentialTest(unittest.TestCase):
         got = dict(l.split("=", 1) for l in self.fill_env("oss-org/project.git").stdout.splitlines())
         self.assertEqual(got["password"], "tok-work-user")  # gh's own helper, active account
 
+    def test_strict_owner_flag_invalid_and_mixed_targets(self):
+        self.map_(default="personal-user")
+        # `@me` (case-insensitive) routes to ghaccount.default when sole target.
+        for args in (
+            ["search", "prs", "--owner", "@me"],
+            ["search", "prs", "--owner=@ME"],
+            ["search", "prs", "--owner", "@me,@ME"],
+            ["project", "list", "--owner", "@me"],
+        ):
+            self.assert_token(args, "tok-personal-user", cwd=self.work)
+
+        # Identical comma-separated --owner values resolve cleanly.
+        self.assert_token(["search", "prs", "--owner", "oss-org,oss-org"], "tok-personal-user", cwd=self.work)
+        self.assert_token(["search", "prs", "--owner=work-org,WORK-ORG"], "tok-work-user", cwd=self.oss)
+
+        # Conflicting --owner values (including @me + explicit owner or comma-separated) fail closed.
+        for args in (
+            ["search", "prs", "--owner", "@me", "--owner", "work-org"],
+            ["search", "prs", "--owner", "@me,work-org"],
+            ["search", "prs", "--owner", "oss-org,work-org"],
+            ["search", "prs", "--owner=oss-org,work-org"],
+        ):
+            self.assert_refused(args, "more than one GitHub owner", cwd=self.work)
+
+        # Empty or invalid --owner values and invalid github.com targets fail closed under strict=1.
+        for args in (
+            ["search", "prs", "--owner", ""],
+            ["search", "prs", "--owner="],
+            ["search", "prs", "--owner", "oss-org,"],
+            ["search", "prs", "--owner", "bad_name"],
+            ["search", "prs", "--owner", "oss-org,bad_name"],
+            ["pr", "list", "-R", "bad_name/repo"],
+            ["pr", "list", "-R", "github.com/bad_name/repo"],
+            ["api", "users/bad_name"],
+            ["repo", "view", "bad_name/repo"],
+        ):
+            self.assert_refused(args, "invalid GitHub owner", cwd=self.work)
+        self.assert_refused(["pr", "list"], "invalid GitHub owner", cwd=self.work, GH_REPO="bad_name/repo")
+
+        # Mixed foreign-host + github.com explicit targets fail closed under strict=1.
+        for args in (
+            ["pr", "view", "https://acme.ghe.com/oss-org/a/pull/1", "https://github.com/work-org/b/pull/2"],
+            ["pr", "view", "https://github.com/work-org/b/pull/2", "https://acme.ghe.com/oss-org/a/pull/1"],
+            ["pr", "view", "https://acme.ghe.com/oss-org/a/pull/1", "--owner", "@me"],
+            ["pr", "view", "https://acme.ghe.com/oss-org/a/pull/1", "--owner", "work-org"],
+        ):
+            self.assert_refused(args, "mix GitHub and non-GitHub hosts", cwd=self.work)
+
+        # Legacy mode (ghaccount.default unset) preserves passthrough for all of these.
+        self.git("config", "--file", self.owned, "--unset", "ghaccount.default")
+        for args in (
+            ["search", "prs", "--owner", "@me"],
+            ["search", "prs", "--owner", "@me", "--owner", "work-org"],
+            ["search", "prs", "--owner", "oss-org,work-org"],
+            ["search", "prs", "--owner", ""],
+            ["search", "prs", "--owner="],
+            ["pr", "list", "-R", "bad_name/repo"],
+            ["api", "users/bad_name"],
+            ["pr", "view", "https://acme.ghe.com/oss-org/a/pull/1", "https://github.com/work-org/b/pull/2"],
+            ["pr", "view", "https://github.com/work-org/b/pull/2", "https://acme.ghe.com/oss-org/a/pull/1"],
+        ):
+            self.assert_passthrough(args, cwd=self.work)
+
+    def test_helper_redacts_invalid_account_value_on_stderr(self):
+        self.map_(default="personal-user")
+        secret_pat = "ghp_secret123"
+        # Invalid account in ghaccount.default must fail closed and never echo the raw value.
+        self.git("config", "--file", self.owned, "ghaccount.default", secret_pat)
+        r = self.run_(self.installed, "get",
+                      input="protocol=https\nhost=github.com\npath=oss-org/project.git\n\n")
+        self.assertEqual((r.returncode, r.stdout), (0, "quit=1\n"))
+        self.assertIn("ghaccount.default is not a gh account name", r.stderr)
+        self.assertIn("git config --global ghaccount.default <account>", r.stderr)
+        self.assertNotIn(secret_pat, r.stdout + r.stderr)
+
+        # Same for an explicit ghaccount.<owner> mapping.
+        self.git("config", "--file", self.owned, "ghaccount.work-org", secret_pat)
+        r = self.run_(self.installed, "get",
+                      input="protocol=https\nhost=github.com\npath=work-org/app.git\n\n")
+        self.assertEqual((r.returncode, r.stdout), (0, "quit=1\n"))
+        self.assertIn("ghaccount.work-org is not a gh account name", r.stderr)
+        self.assertIn("git config --global ghaccount.work-org <account>", r.stderr)
+        self.assertNotIn(secret_pat, r.stdout + r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

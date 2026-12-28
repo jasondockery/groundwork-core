@@ -263,7 +263,14 @@ get() {
     printf 'quit=1\n'
     return 0
   fi
-  case "$account" in ''|-*|*[!A-Za-z0-9-]*) refuse "$owner" "$account" "that is not an account name" "$via"; return 0 ;; esac
+  case "$account" in
+    ''|-*|*[!A-Za-z0-9-]*)
+      printf 'owner-credential-helper: %s is not a gh account name; fix: git config --global %s <account>\n' \
+        "$key" "$key" >&2
+      printf 'quit=1\n'
+      return 0
+      ;;
+  esac
   # Probe mode: return the mapped account and the caller's nonce without
   # calling gh, so setup and the doctor can prove this helper answered.
   if [ -n "${GROUNDWORK_CREDENTIAL_PROBE:-}" ]; then

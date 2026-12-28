@@ -369,14 +369,20 @@ explicit_seen=0
 explicit_owner=
 explicit_conflict=0
 explicit_foreign=0
+explicit_invalid=0
+explicit_me=0
 skip_kind=
+
+record_explicit_foreign() {
+  explicit_seen=1
+  explicit_foreign=1
+}
 
 record_explicit_owner() {
   local cand=$1
   explicit_seen=1
-  if [ -z "$cand" ]; then
-    explicit_conflict=1
-    explicit_foreign=1
+  if [ -z "$cand" ] || ! valid_owner "$cand"; then
+    explicit_invalid=1
     return 0
   fi
   if [ -z "$explicit_owner" ]; then
@@ -386,9 +392,46 @@ record_explicit_owner() {
   fi
 }
 
+record_owner_item() {
+  local item=$1
+  explicit_seen=1
+  if [ -z "$item" ]; then
+    explicit_invalid=1
+    return 0
+  fi
+  if [ "$(lower "$item")" = "@me" ]; then
+    explicit_me=1
+    return 0
+  fi
+  record_explicit_owner "$item"
+}
+
+record_owner_flag() {
+  local rest=$1 item
+  explicit_seen=1
+  if [ -z "$rest" ]; then
+    explicit_invalid=1
+    return 0
+  fi
+  while :; do
+    case "$rest" in
+      *,*)
+        item=${rest%%,*}
+        rest=${rest#*,}
+        record_owner_item "$item"
+        ;;
+      *)
+        record_owner_item "$rest"
+        break
+        ;;
+    esac
+  done
+}
+
 # Match a positional URL argument only when it has no whitespace. When
-# is_primary=1, a non-github.com URL marks a non-GitHub target (pass through
-# without falling back to origin); otherwise non-github.com URLs are ignored.
+# is_primary=1 (or another explicit target was already seen), a non-github.com
+# URL marks a non-GitHub target (pass through without falling back to origin,
+# or refuse when mixed with a github.com target in strict mode).
 check_target_url() {
   local cand=$1 is_primary=$2 url_owner
   case "$cand" in
@@ -396,8 +439,8 @@ check_target_url() {
     *://*|*@*:*|[Gg][Ii][Tt][Hh][Uu][Bb].[Cc][Oo][Mm]:*)
       if url_owner=$(owner_from_url "$cand"); then
         record_explicit_owner "$url_owner"
-      elif [ "$is_primary" = 1 ]; then
-        record_explicit_owner ""
+      elif [ "$is_primary" = 1 ] || [ "$explicit_seen" = 1 ]; then
+        record_explicit_foreign
       fi
       ;;
   esac
@@ -408,7 +451,7 @@ for arg in "$@"; do
     case "$skip_kind" in
       repo) repo_arg=$arg ;;
       host) host_arg=$arg ;;
-      owner) record_explicit_owner "$arg" ;;
+      owner) record_owner_flag "$arg" ;;
     esac
     skip_kind=
     continue
@@ -443,7 +486,7 @@ for arg in "$@"; do
       skip_kind=owner
       ;;
     --owner=*)
-      record_explicit_owner "${arg#--owner=}"
+      record_owner_flag "${arg#--owner=}"
       ;;
     -*)
       # Subcommand-specific value-taking flags (verified against gh).
@@ -596,7 +639,7 @@ if [ "$first_cmd" = api ] && [ -n "$second_pos" ]; then
       if url_owner=$(owner_from_url "$ep"); then
         record_explicit_owner "$url_owner"
       else
-        record_explicit_owner ""
+        record_explicit_foreign
       fi
       ep=
       ;;
@@ -638,14 +681,14 @@ elif [ "$first_cmd" = repo ] && [ -n "$third_pos" ]; then
           if repo_pos_owner=$(owner_from_repo_arg "$third_pos"); then
             record_explicit_owner "$repo_pos_owner"
           elif [ "${third_pos#*/}" != "$third_pos" ]; then
-            record_explicit_owner ""
+            record_explicit_foreign
           fi
           ;;
         view|clone|fork|edit|delete|archive|unarchive|sync|set-default)
           if repo_pos_owner=$(owner_from_repo_arg "$third_pos"); then
             record_explicit_owner "$repo_pos_owner"
           elif [ "${third_pos#*/}" != "$third_pos" ]; then
-            record_explicit_owner ""
+            record_explicit_foreign
           fi
           ;;
       esac
@@ -660,13 +703,29 @@ if [ "$repo_seen" = 1 ]; then
 elif [ -n "${GH_REPO:-}" ]; then
   owner=$(owner_from_repo_arg "$GH_REPO") || exec_real_gh "$@"
 elif [ "$explicit_seen" = 1 ]; then
-  # A non-github.com target is never given a github.com token.
-  [ "$explicit_foreign" = 0 ] && [ -n "$explicit_owner" ] || exec_real_gh "$@"
-  if [ "$explicit_conflict" = 1 ]; then
+  if [ "$explicit_foreign" = 1 ]; then
+    if [ -n "$explicit_owner" ] || [ "$explicit_conflict" = 1 ] || [ "$explicit_me" = 1 ] || [ "$explicit_invalid" = 1 ]; then
+      load_default
+      [ "$strict" = 1 ] || exec_real_gh "$@"
+      refuse "explicit targets mix GitHub and non-GitHub hosts; fix: run one command per host, or pass -R OWNER/REPO"
+    fi
+    # A non-github.com target is never given a github.com token.
+    exec_real_gh "$@"
+  fi
+  if [ "$explicit_invalid" = 1 ]; then
+    load_default
+    [ "$strict" = 1 ] || exec_real_gh "$@"
+    refuse "explicit target names an invalid GitHub owner; fix: check the owner name or pass -R OWNER/REPO"
+  fi
+  if [ "$explicit_conflict" = 1 ] || { [ "$explicit_me" = 1 ] && [ -n "$explicit_owner" ]; }; then
     load_default
     [ "$strict" = 1 ] || exec_real_gh "$@"
     refuse "explicit targets name more than one GitHub owner; fix: run one command per owner, or pass -R OWNER/REPO"
   fi
+  if [ "$explicit_me" = 1 ]; then
+    use_default "$@"
+  fi
+  [ -n "$explicit_owner" ] || exec_real_gh "$@"
   owner=$explicit_owner
 else
   # Global / authenticated-user commands never fall back to cwd origin.
@@ -684,7 +743,11 @@ else
   owner=$(owner_from_url "$origin_url") || exec_real_gh "$@"
 fi
 
-valid_owner "$owner" || exec_real_gh "$@"
+if ! valid_owner "$owner"; then
+  load_default
+  [ "$strict" = 1 ] || exec_real_gh "$@"
+  refuse "target names an invalid GitHub owner; fix: check the owner name or pass -R OWNER/REPO"
+fi
 
 # A git config key must start with a letter, so an owner such as `1password`
 # can never be mapped: treat it as unmapped without asking git.
