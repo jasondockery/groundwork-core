@@ -460,6 +460,12 @@ class NeverTouchTest(Fixture):
             ["pnpm", "store", "path"],
             ["pnpm", "store", "prune", "--force"],
             ["pnpm", "install"],
+            ["sudo", "-n", "pnpm", "store", "prune"],
+            ["mise", "exec", "--", "bash"],
+            ["mise", "prune"],
+            ["mise", "install"],
+            ["mise", "cache", "clear", "--extra"],
+            ["sudo", "-n", "mise", "cache", "clear"],
             ["rm", "-rf", "~/.ssh"],
             ["rm", "-rf", ".ssh"],
             ["rm", "-rf", f"{self.home}/.aws"],
@@ -507,6 +513,7 @@ class NeverTouchTest(Fixture):
         allowed = (
             ["docker", "builder", "prune", "--all", "--force", "--filter", "until=168h"],
             ["docker", "image", "prune", "--all", "--force"],
+            ["mise", "cache", "clear"],
             ["pnpm", "store", "prune"],
             ["npm", "cache", "clean", "--force"],
             ["npm", "cache", "clean", "--force", "--cache", f"{self.home}/.npm"],
@@ -583,6 +590,8 @@ class NeverTouchTest(Fixture):
             ('dc_step auto any docker-build-cache "Cache"', "must stand down"),
             ('dc_step ask any docker-images "Images"', "must stand down"),
             ('dc_step auto any npm-cache "npm"', "must stand down"),
+            ('dc_step auto any mise-cache "mise"', "must stand down"),
+            ('dc_step auto any pnpm-store "pnpm"', "must stand down"),
         ):
             self.steps.write_text(f"dc_adapter_steps() {{ {declaration}; }}\nDC_TRASH_DIR=\"$HOME/.Trash\"\n")
             result = self.run_steps()
@@ -2669,9 +2678,14 @@ dc_adapter_steps() {
 
         wt_file = self.home / ".t3/worktrees/lane-1/app.txt"
         scratch_file = self.home / ".t3/scratch/recent/tmp.txt"
+        stale_scratch_file = self.home / ".t3/scratch/old-session/tmp.txt"
+        log_file = self.home / ".t3/logs/session.log"
         claude_file = self.home / ".claude/projects/demo/session.jsonl"
         self.fill(wt_file, 24)
         self.fill(scratch_file, 16)
+        self.fill(stale_scratch_file, 16)
+        self.age_tree(self.home / ".t3/scratch/old-session", 10)
+        self.fill(log_file, 12)
         self.fill(claude_file, 32)
 
         report = self.run_steps("--report-only")
@@ -2680,14 +2694,437 @@ dc_adapter_steps() {
         self.assertIn("at ~/.t3/worktrees.", report.stdout)
         self.assertIn("T3 scratch:", report.stdout)
         self.assertIn("at ~/.t3/scratch.", report.stdout)
+        self.assertIn("1 entry(s) older than 7d.", report.stdout)
+        self.assertIn("T3 logs:", report.stdout)
+        self.assertIn("at ~/.t3/logs.", report.stdout)
         self.assertIn("Claude project sessions:", report.stdout)
         self.assertIn("at ~/.claude/projects.", report.stdout)
         self.assertTrue(wt_file.exists())
         self.assertTrue(scratch_file.exists())
+        self.assertTrue(stale_scratch_file.exists())
+        self.assertTrue(log_file.exists())
         self.assertTrue(claude_file.exists())
         # ~/.t3/worktrees and ~/.t3/state/db remain protected by never-touch.
         self.assertEqual(self.run_script("check-path", "~/.t3/worktrees").returncode, 1)
         self.assertEqual(self.run_script("check-path", "~/.t3/state/db").returncode, 1)
+
+    def test_stray_git_checkouts_in_cache_warn_read_only(self):
+        # Clean cache without .git emits no warning.
+        self.fill(self.home / ".cache/pip/wheel.whl", 16)
+        clean_report = self.run_steps("--report-only")
+        self.assertEqual(clean_report.returncode, 0, clean_report.stderr)
+        self.assertNotIn("stray Git checkout", clean_report.stdout)
+
+        # Top-level and one-level nested stray Git checkouts under ~/.cache.
+        top_repo = self.home / ".cache/stray-top"
+        nested_repo = self.home / ".cache/group/stray-nested"
+        (top_repo / ".git").mkdir(parents=True)
+        self.fill(top_repo / "README.md", 4)
+        (nested_repo / ".git").mkdir(parents=True)
+        self.fill(nested_repo / "README.md", 4)
+
+        # Symlink pointing to an external repo must not be followed.
+        external_repo = self.home / "external-repo"
+        (external_repo / ".git").mkdir(parents=True)
+        (self.home / ".cache/link-to-repo").symlink_to(external_repo)
+
+        # Separate XDG_CACHE_HOME with its own stray repo.
+        xdg_cache = self.home / "alt-cache"
+        xdg_repo = xdg_cache / "xdg-stray"
+        (xdg_repo / ".git").mkdir(parents=True)
+        self.fill(xdg_repo / "README.md", 4)
+
+        report = self.run_steps("--report-only", env={"XDG_CACHE_HOME": str(xdg_cache)})
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertIn("Warning: stray Git checkout(s) found under ~/.cache", report.stdout)
+        self.assertIn("~/.cache/stray-top", report.stdout)
+        self.assertIn("~/.cache/group/stray-nested", report.stdout)
+        self.assertNotIn("link-to-repo", report.stdout)
+        self.assertIn("Warning: stray Git checkout(s) found under ~/alt-cache", report.stdout)
+        self.assertIn("~/alt-cache/xdg-stray", report.stdout)
+        # Strictly read-only: nothing is removed.
+        self.assertTrue((top_repo / "README.md").exists())
+        self.assertTrue((nested_repo / "README.md").exists())
+        self.assertTrue((xdg_repo / "README.md").exists())
+
+        # When XDG_CACHE_HOME points to ~/.cache, do not duplicate the warning.
+        same_xdg = self.run_steps("--report-only", env={"XDG_CACHE_HOME": str(self.home / ".cache")})
+        self.assertEqual(same_xdg.returncode, 0, same_xdg.stderr)
+        self.assertEqual(same_xdg.stdout.count("Warning: stray Git checkout(s) found under ~/.cache"), 1)
+
+        # Trailing slash on a symlinked XDG_CACHE_HOME must not dereference the symlink.
+        xdg_link = self.home / "xdg-cache-link"
+        xdg_link.symlink_to(xdg_cache)
+        trailing_link = self.run_steps("--report-only", env={"XDG_CACHE_HOME": f"{xdg_link}/"})
+        self.assertEqual(trailing_link.returncode, 0, trailing_link.stderr)
+        self.assertNotIn("xdg-stray", trailing_link.stdout)
+
+        # Nested XDG_CACHE_HOME inside ~/.cache must not double-warn on the same repo.
+        nested_xdg = self.run_steps("--report-only", env={"XDG_CACHE_HOME": str(self.home / ".cache/group")})
+        self.assertEqual(nested_xdg.returncode, 0, nested_xdg.stderr)
+        self.assertEqual(nested_xdg.stdout.count("stray-nested"), 1)
+
+        # Directory name containing a newline is flattened to one line and does not split output.
+        nl_repo = self.home / ".cache" / "line1\nline2"
+        (nl_repo / ".git").mkdir(parents=True)
+        nl_report = self.run_steps("--report-only")
+        self.assertEqual(nl_report.returncode, 0, nl_report.stderr)
+        self.assertIn("~/.cache/line1 line2", nl_report.stdout)
+        self.assertNotIn("\n    line2\n", nl_report.stdout)
+
+        # When ~/.cache is a symlink to a real XDG_CACHE_HOME, XDG_CACHE_HOME is still scanned.
+        shutil.rmtree(self.home / ".cache")
+        (self.home / ".cache").symlink_to(xdg_cache)
+        sym_default = self.run_steps("--report-only", env={"XDG_CACHE_HOME": str(xdg_cache)})
+        self.assertEqual(sym_default.returncode, 0, sym_default.stderr)
+        self.assertIn("Warning: stray Git checkout(s) found under ~/alt-cache", sym_default.stdout)
+        self.assertIn("~/alt-cache/xdg-stray", sym_default.stdout)
+
+
+class MiseCacheTest(Fixture):
+    MISE_STEPS = """\
+dc_adapter_steps() {
+  dc_step auto tool mise-cache "mise cache"
+}
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.steps.write_text(self.MISE_STEPS)
+
+    def default_mise_cache(self):
+        if os.uname().sysname == "Darwin":
+            return self.home / "Library/Caches/mise"
+        return self.home / ".cache/mise"
+
+    def write_mise(self, body=None):
+        if body is None:
+            body = textwrap.dedent("""\
+                #!/bin/bash
+                resolve_cache() {
+                  if [[ -n "${MISE_CACHE_DIR:-}" ]]; then
+                    printf '%s\\n' "$MISE_CACHE_DIR"
+                  elif [[ -n "${XDG_CACHE_HOME:-}" ]]; then
+                    printf '%s\\n' "${XDG_CACHE_HOME%/}/mise"
+                  elif [[ "${OSTYPE:-}" == darwin* ]]; then
+                    printf '%s\\n' "$HOME/Library/Caches/mise"
+                  else
+                    printf '%s\\n' "$HOME/.cache/mise"
+                  fi
+                }
+                case "$1 ${2:-}" in
+                  "cache path")
+                    resolve_cache
+                    ;;
+                  "cache clear")
+                    printf 'mise %s offline=%s auto=%s cache_dir=%s\\n' \
+                      "$*" "${MISE_OFFLINE:-}" "${MISE_AUTO_INSTALL:-}" "${MISE_CACHE_DIR:-}" >>"$FAKE_LOG"
+                    target="$(resolve_cache)"
+                    rm -rf "$target"
+                    ;;
+                  *) echo "fake mise: unexpected: $*" >&2; exit 99 ;;
+                esac
+                """)
+        self.write_tool("mise", body)
+
+    def test_missing_tool_or_empty_cache_or_failed_query(self):
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("mise cache: not available (mise is not installed).", result.stdout)
+
+        self.write_mise()
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("mise cache: nothing to clear (there is no cache yet).", result.stdout)
+        self.assertEqual(self.commands(), [])
+
+        # Failed or multi-line mise cache path fails closed.
+        for bad_body in (
+            "#!/bin/bash\nexit 1\n",
+            "#!/bin/bash\nprintf '/a\\n/b\\n'\n",
+        ):
+            self.write_mise(bad_body)
+            bad = self.run_steps("--dry-run")
+            self.assertEqual(bad.returncode, 0, bad.stderr)
+            self.assertIn("mise cache: not available", bad.stdout)
+            self.assertEqual(self.commands(), [])
+
+    def test_dry_run_and_act_reclaim_cache_without_touching_runtimes(self):
+        self.write_mise()
+        cache_dir = self.default_mise_cache()
+        runtime_file = self.home / ".local/share/mise/installs/node/22.0.0/bin/node"
+        shim_file = self.home / ".local/share/mise/shims/node"
+        self.fill(cache_dir / "node/22.0.0/archive.tar.gz", 64)
+        self.fill(runtime_file, 16)
+        self.fill(shim_file, 4)
+
+        dry = self.run_steps("--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("Would run: mise cache clear", dry.stdout)
+        self.assertTrue((cache_dir / "node/22.0.0/archive.tar.gz").exists())
+        self.assertEqual(self.commands(), [])
+
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("mise cache: cleared. Freed", result.stdout)
+        self.assertIn(f"mise cache clear offline=1 auto=0 cache_dir={cache_dir}", self.commands())
+        self.assertFalse(cache_dir.exists())
+        self.assertTrue(runtime_file.exists())
+        self.assertTrue(shim_file.exists())
+
+    def test_env_precedence_and_runtime_overlap_refusal(self):
+        self.write_mise()
+        xdg_cache = self.home / "xdg-cache"
+        custom_cache = self.home / "custom-mise-cache"
+        self.fill(xdg_cache / "mise/blob.tgz", 32)
+        self.fill(custom_cache / "blob.tgz", 48)
+
+        # MISE_CACHE_DIR wins over XDG_CACHE_HOME.
+        dry = self.run_steps("--dry-run", env={"XDG_CACHE_HOME": str(xdg_cache), "MISE_CACHE_DIR": str(custom_cache)})
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("in ~/custom-mise-cache; unused download archives go.", dry.stdout)
+
+        # XDG_CACHE_HOME/mise is used when MISE_CACHE_DIR is unset.
+        dry_xdg = self.run_steps("--dry-run", env={"XDG_CACHE_HOME": str(xdg_cache)})
+        self.assertEqual(dry_xdg.returncode, 0, dry_xdg.stderr)
+        self.assertIn("in ~/xdg-cache/mise; unused download archives go.", dry_xdg.stdout)
+
+        # Overlapping ~/.local/share/mise, case variants, ~-prefixed, relative, and symlinked data dirs are refused.
+        runtime_dir = self.home / ".local/share/mise"
+        self.fill(runtime_dir / "installs/node/bin", 16)
+        real_data = self.home / "real-data"
+        self.fill(real_data / "installs/python/bin", 16)
+        link_data = self.home / "link-data"
+        link_data.symlink_to(real_data)
+
+        for label, extra_env in (
+            ("default runtime child", {"MISE_CACHE_DIR": str(runtime_dir / "downloads")}),
+            ("case-mismatched child", {"MISE_CACHE_DIR": str(self.home / ".local/share/MISE/downloads")}),
+            ("case-mismatched symlinked MISE_DATA_DIR", {
+                "MISE_DATA_DIR": str(link_data),
+                "MISE_CACHE_DIR": str(self.home / "REAL-DATA/sub"),
+            }),
+            ("tilde MISE_DATA_DIR", {
+                "MISE_DATA_DIR": "~/real-data",
+                "MISE_CACHE_DIR": str(real_data / "downloads"),
+            }),
+            ("relative MISE_DATA_DIR", {
+                "MISE_DATA_DIR": "real-data",
+                "MISE_CACHE_DIR": str(real_data / "downloads"),
+            }),
+            ("tilde XDG_DATA_HOME", {
+                "XDG_DATA_HOME": "~/custom-xdg-data",
+                "MISE_CACHE_DIR": str(self.home / "custom-xdg-data/mise/sub"),
+            }),
+            ("relative XDG_DATA_HOME", {
+                "XDG_DATA_HOME": "rel-xdg-data",
+                "MISE_CACHE_DIR": str(self.home / "rel-xdg-data/mise/sub"),
+            }),
+        ):
+            overlap = self.run_steps(env=extra_env)
+            self.assertEqual(overlap.returncode, 0, (label, overlap.stderr))
+            self.assertIn("overlaps installed mise runtimes or shims", overlap.stdout, label)
+            self.assertEqual(self.commands(), [], label)
+
+        # Protected path (~/.ssh) is refused.
+        (self.home / ".ssh").mkdir(exist_ok=True)
+        prot = self.run_steps(env={"MISE_CACHE_DIR": str(self.home / ".ssh")})
+        self.assertEqual(prot.returncode, 0, prot.stderr)
+        self.assertIn("protected path", prot.stdout)
+        self.assertEqual(self.commands(), [])
+
+    def test_refuses_if_mise_cache_path_changes_between_plan_and_act(self):
+        cache_a = self.home / "mise-a"
+        cache_b = self.home / "mise-b"
+        self.fill(cache_a / "a.tgz", 32)
+        self.fill(cache_b / "b.tgz", 32)
+        marker = self.state / "mise-path-switched"
+        self.write_mise(textwrap.dedent(f"""\
+            #!/bin/bash
+            case "$1 ${{2:-}}" in
+              "cache path")
+                if [[ -f "{marker}" ]]; then
+                  printf '%s\\n' "{cache_b}"
+                else
+                  : >"{marker}"
+                  printf '%s\\n' "{cache_a}"
+                fi
+                ;;
+              "cache clear")
+                printf 'mise cache clear\\n' >>"$FAKE_LOG"
+                ;;
+            esac
+            """))
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("mise cache path changed after it was checked", result.stdout)
+        self.assertEqual(self.commands(), [])
+
+    def test_stands_down_during_tests_or_active_mise_install(self):
+        self.write_mise()
+        cache_dir = self.default_mise_cache()
+        self.fill(cache_dir / "archive.tgz", 32)
+
+        # Running test lane stands down mise-cache.
+        self.fake_ps("  20 node /w/node_modules/vitest/vitest.mjs run\n")
+        test_run = self.run_steps()
+        self.assertEqual(test_run.returncode, 0, test_run.stderr)
+        self.assertIn("mise cache: skipped because test processes are running", test_run.stdout)
+        self.assertTrue((cache_dir / "archive.tgz").exists())
+
+        # Active mise install stands down mise-cache.
+        self.fake_ps("  55 /opt/homebrew/bin/mise install node@22\n")
+        busy_run = self.run_steps()
+        self.assertEqual(busy_run.returncode, 0, busy_run.stderr)
+        self.assertIn("mise is actively installing or updating (pid 55)", busy_run.stdout)
+        self.assertTrue((cache_dir / "archive.tgz").exists())
+        self.assertEqual(self.commands(), [])
+
+
+class PnpmStoreTest(Fixture):
+    PNPM_STEPS = """\
+dc_adapter_steps() {
+  dc_step auto tool pnpm-store "pnpm store"
+}
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.steps.write_text(self.PNPM_STEPS)
+
+    def write_pnpm(self, store_path, prune_body=""):
+        body = textwrap.dedent(f"""\
+            #!/bin/bash
+            printf 'pnpm %s net=%s offline=%s\\n' "$*" "${{COREPACK_ENABLE_NETWORK:-}}" "${{MISE_OFFLINE:-}}" >>"$FAKE_LOG"
+            case "$1 ${{2:-}}" in
+              "store path") printf '%s\\n' {store_path!r} ;;
+              "store prune")
+                {prune_body}
+                ;;
+              *) echo "fake pnpm: unexpected: $*" >&2; exit 99 ;;
+            esac
+            """)
+        self.write_tool("pnpm", body)
+
+    def test_missing_tool_or_missing_store_or_failed_query(self):
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pnpm store: not available (pnpm is not installed).", result.stdout)
+
+        store = self.home / ".local/share/pnpm/store/v10"
+        self.write_pnpm(str(store))
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pnpm store: nothing to clear (there is no pnpm store yet).", result.stdout)
+
+        # Failed store path query fails closed and never runs prune.
+        self.write_tool("pnpm", '#!/bin/bash\nprintf "pnpm %s\\n" "$*" >>"$FAKE_LOG"\nexit 1\n')
+        failed = self.run_steps()
+        self.assertEqual(failed.returncode, 0, failed.stderr)
+        self.assertIn("pnpm store: not available (pnpm's store location could not be read).", failed.stdout)
+        self.assertFalse([c for c in self.commands() if "prune" in c])
+
+    def test_protected_or_symlinked_store_path_is_refused(self):
+        (self.home / ".t3").mkdir(parents=True)
+        (self.home / ".ssh").mkdir(parents=True)
+        self.fill(self.home / ".t3/state.db", 16)
+        self.fill(self.home / ".ssh/id_ed25519", 4)
+        store_link = self.home / "Library/pnpm/store/v11"
+        store_link.parent.mkdir(parents=True)
+        store_link.symlink_to(self.home / ".t3")
+
+        for target in (store_link, self.home / ".ssh"):
+            self.write_pnpm(str(target), prune_body='echo "should not run" >&2; exit 1')
+            result = self.run_steps()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("its store is at a protected path", result.stdout, target)
+            self.assertFalse([c for c in self.commands() if "prune" in c], target)
+
+    def test_refuses_if_pnpm_store_path_changes_between_plan_and_act(self):
+        store_a = self.home / ".local/share/pnpm/store/v10"
+        store_b = self.home / ".local/share/pnpm/store/v11"
+        self.fill(store_a / "files/00/a.bin", 32)
+        self.fill(store_b / "files/00/b.bin", 32)
+        counter = self.state / "pnpm-path-count"
+        self.write_tool("pnpm", textwrap.dedent(f"""\
+            #!/bin/bash
+            printf 'pnpm %s\\n' "$*" >>"$FAKE_LOG"
+            case "$1 ${{2:-}}" in
+              "store path")
+                n=0
+                [[ ! -f "{counter}" ]] || n="$(cat "{counter}")"
+                n=$((n + 1))
+                printf '%s\\n' "$n" >"{counter}"
+                # Call 1: dc_load_pnpm_store, Call 2: dc_plan_pnpm_store, Call 3: dc_act_pnpm_store
+                if [[ "$n" -ge 3 ]]; then
+                  printf '%s\\n' "{store_b}"
+                else
+                  printf '%s\\n' "{store_a}"
+                fi
+                ;;
+              "store prune")
+                echo "should not run" >&2
+                exit 1
+                ;;
+            esac
+            """))
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("pnpm store path changed after it was checked", result.stdout)
+        self.assertFalse([c for c in self.commands() if "prune" in c])
+
+    def test_dry_run_act_and_zero_freed_reporting(self):
+        store = self.home / ".local/share/pnpm/store/v10"
+        orphan = store / "files/00/orphan.bin"
+        kept = store / "files/00/referenced.bin"
+        self.fill(orphan, 64)
+        self.fill(kept, 32)
+
+        self.write_pnpm(str(store), prune_body=f'rm -f "{orphan}"')
+        dry = self.run_steps("--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("Would run: pnpm store prune", dry.stdout)
+        self.assertTrue(orphan.exists())
+        self.assertFalse([c for c in self.commands() if "prune" in c])
+
+        result = self.run_steps()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pnpm store: cleared. Freed", result.stdout)
+        self.assertIn("pnpm store prune net=0 offline=1", self.commands())
+        self.assertFalse(orphan.exists())
+        self.assertTrue(kept.exists())
+
+        # Second run with nothing unreferenced reports nothing unreferenced to prune.
+        second = self.run_steps()
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("pnpm store: nothing unreferenced to prune", second.stdout)
+        self.assertTrue(kept.exists())
+
+    def test_stands_down_during_tests_or_active_pnpm_install(self):
+        store = self.home / "Library/pnpm/store/v10"
+        self.fill(store / "files/00/blob.bin", 64)
+        self.write_pnpm(str(store), prune_body='echo "should not run" >&2; exit 1')
+
+        # Running test lane stands down pnpm-store.
+        self.fake_ps("  20 pnpm test\n")
+        test_run = self.run_steps()
+        self.assertEqual(test_run.returncode, 0, test_run.stderr)
+        self.assertIn("pnpm store: skipped because test processes are running", test_run.stdout)
+        self.assertFalse([c for c in self.commands() if "prune" in c])
+
+        # Active pnpm / pnpx store-mutating commands stand down pnpm-store.
+        for pid, cmd in (
+            ("77", "/opt/node/bin/pnpm install --frozen-lockfile"),
+            ("78", "/opt/node/bin/pnpx create-vite"),
+            ("79", "/opt/node/bin/pnpm create next-app"),
+            ("80", "/opt/node/bin/pnpm dedupe"),
+            ("81", "node /opt/node/lib/pnpm.cjs install-test"),
+        ):
+            self.fake_ps(f"  {pid} {cmd}\n")
+            busy_run = self.run_steps()
+            self.assertEqual(busy_run.returncode, 0, (cmd, busy_run.stderr))
+            self.assertIn(f"pnpm is actively running (pid {pid})", busy_run.stdout, cmd)
+            self.assertFalse([c for c in self.commands() if "prune" in c], cmd)
 
 
 class DocsTest(unittest.TestCase):
