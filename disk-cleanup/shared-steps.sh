@@ -15,6 +15,7 @@
 dc_declare_shared_commands() {
   dc_allow_command docker builder prune --all --force --filter "until=$DC_DOCKER_BUILD_CACHE_AGE"
   dc_allow_command docker image prune --all --force
+  dc_allow_command mise cache clear
   dc_allow_command pnpm store prune
   # Later arguments pin the cache path the plan checked.
   dc_allow_command_prefix npm cache clean --force
@@ -265,6 +266,345 @@ dc_act_npm_cache() {
   fi
   if [[ "$after_status" -eq 0 && "$dc_kib" -le "$before" ]]; then
     DC_ACT_TEXT="Freed $(dc_format_kib "$((before - dc_kib))")."
+  else
+    DC_ACT_TEXT="The size afterwards could not be measured."
+  fi
+}
+
+# ---- mise ----------------------------------------------------------------------
+
+# Returns 0 and sets dc_mise_busy_reason when mise is actively installing or
+# updating (or when the process list cannot be read, failing closed).
+dc_mise_install_active() {
+  local listing pids
+  dc_mise_busy_reason=""
+  if ! listing="$(ps -eww -o pid=,command= 2>/dev/null)" || [[ -z "$listing" ]]; then
+    dc_mise_busy_reason="running processes could not be listed, so an active mise install cannot be ruled out"
+    return 0
+  fi
+  pids="$(LC_ALL=C awk -v self="$$" '
+    {
+      text = $0
+      pid = text
+      sub(/^[ ]*/, "", pid)
+      sub(/[ ].*$/, "", pid)
+      if (pid == self) next
+      sub(/^[ ]*[0-9]+[ ]+/, "", text)
+      text = text " "
+      if (text ~ /^([^ ]*\/)?mise( [^ ]+)* (install|i|upgrade|up|use|reshim|self-update|plugins (install|update|upgrade))[ ]/) {
+        print pid
+      }
+    }' <<<"$listing")"
+  [[ -n "$pids" ]] || return 1
+  dc_mise_busy_reason="mise is actively installing or updating ($(awk '
+    NR <= 3 { printf "%spid %s", (NR > 1 ? ", " : ""), $1 }
+    END { if (NR > 3) printf ", and %d more", NR - 3 }' <<<"$pids"))"
+  return 0
+}
+
+# Returns 0 when path overlaps a mise runtime/shims data directory.
+# Fails closed when any data directory cannot be resolved safely, handles ~ and
+# relative paths, walks ancestors with -ef for symlinks/case-insensitive volumes,
+# and also compares lowercased segments for non-existent children.
+dc_mise_path_overlaps_data() { # canonical_cache_path
+  local cache_path="$1" cache_lc data_dir data_real data_lc dir
+  cache_lc="$(printf '%s' "$cache_path" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+  for data_dir in "$HOME/.local/share/mise" "${MISE_DATA_DIR:-}" "${XDG_DATA_HOME:+${XDG_DATA_HOME%/}/mise}"; do
+    [[ -n "$data_dir" ]] || continue
+    case "$data_dir" in
+      *[[:cntrl:]]*) return 0 ;;
+    esac
+    if ! dc_canonicalize "$data_dir"; then
+      return 0
+    fi
+    data_real="$dc_canonical"
+    data_lc="$(printf '%s' "$data_real" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+    case "$cache_path/" in
+      "$data_real/"*) return 0 ;;
+    esac
+    case "$data_real/" in
+      "$cache_path/"*) return 0 ;;
+    esac
+    case "$cache_lc/" in
+      "$data_lc/"*) return 0 ;;
+    esac
+    case "$data_lc/" in
+      "$cache_lc/"*) return 0 ;;
+    esac
+    if [[ -e "$data_real" ]]; then
+      dir="$cache_path"
+      while [[ -n "$dir" && "$dir" != "/" ]]; do
+        if [[ -e "$dir" && "$dir" -ef "$data_real" ]]; then
+          return 0
+        fi
+        dir="${dir%/*}"
+      done
+    fi
+    if [[ -e "$cache_path" ]]; then
+      dir="$data_real"
+      while [[ -n "$dir" && "$dir" != "/" ]]; do
+        if [[ -e "$dir" && "$dir" -ef "$cache_path" ]]; then
+          return 0
+        fi
+        dir="${dir%/*}"
+      done
+    fi
+  done
+  return 1
+}
+
+# Sets dc_mise_cache by querying mise cache path (offline). Returns nonzero with
+# DC_PLAN_TEXT set when unavailable, invalid, protected, or overlapping runtimes.
+dc_mise_cache_path() {
+  local status=0 line_count=0 candidate="" resolved=""
+  dc_mise_cache=""
+  if ! command -v mise >/dev/null 2>&1; then
+    DC_PLAN_TEXT="mise is not installed"
+    return 1
+  fi
+  dc_query "mise cache path" mise cache path || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    DC_PLAN_TEXT="mise did not say where its cache is"
+    return 1
+  fi
+  line_count="$(awk 'END { print NR + 0 }' "$dc_output")"
+  if [[ "$line_count" -ne 1 ]]; then
+    DC_PLAN_TEXT="mise returned an unexpected cache path"
+    return 1
+  fi
+  candidate="$(head -n 1 "$dc_output")"
+  case "$candidate" in
+    "" | *[[:cntrl:]]*)
+      DC_PLAN_TEXT="mise returned an unsafe cache path"
+      return 1
+      ;;
+    /*) ;;
+    *)
+      DC_PLAN_TEXT="mise returned a cache path that is not absolute"
+      return 1
+      ;;
+  esac
+  if dc_path_protected "$candidate"; then
+    DC_PLAN_TEXT="its cache is at a protected path: $DC_PROTECT_REASON"
+    return 1
+  fi
+  if ! dc_canonicalize "$candidate"; then
+    DC_PLAN_TEXT="its cache path could not be resolved safely"
+    return 1
+  fi
+  resolved="$dc_canonical"
+  if dc_mise_path_overlaps_data "$resolved"; then
+    DC_PLAN_TEXT="its cache path overlaps installed mise runtimes or shims"
+    return 1
+  fi
+  dc_mise_cache="$resolved"
+}
+
+dc_plan_mise_cache() {
+  local status=0
+  dc_mise_cache_path || return 0
+  if dc_mise_install_active; then
+    DC_PLAN_STATE="unavailable"
+    DC_PLAN_TEXT="$dc_mise_busy_reason"
+    return 0
+  fi
+  if [[ ! -d "$dc_mise_cache" ]]; then
+    DC_PLAN_STATE="nothing"
+    DC_PLAN_TEXT="there is no cache yet"
+    return 0
+  fi
+  dc_measure_kib "$dc_mise_cache" || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    DC_PLAN_TEXT="the cache size could not be measured"
+    return 0
+  fi
+  if [[ "$dc_kib" -eq 0 ]]; then
+    DC_PLAN_STATE="nothing"
+    DC_PLAN_TEXT="the cache is empty"
+    return 0
+  fi
+  dc_mise_cache_kib="$dc_kib"
+  DC_PLAN_STATE="ready"
+  DC_PLAN_TEXT="$(dc_format_kib "$dc_kib") in $(dc_home_display "$dc_mise_cache"); unused download archives go."
+  DC_PLAN_COMMAND="mise cache clear"
+  DC_PLAN_KEY="$dc_mise_cache $dc_kib"
+  DC_PLAN_QUESTION="Clear the mise download cache ($(dc_format_kib "$dc_kib") in $(dc_home_display "$dc_mise_cache"))? Installed runtimes and shims stay."
+}
+
+dc_act_mise_cache() {
+  local before="$dc_mise_cache_kib" planned_cache="$dc_mise_cache" status=0 after_status=0
+  local had_mise_cache_dir=0 saved_mise_cache_dir=""
+  if ! dc_mise_cache_path; then
+    DC_ACT_TEXT="not run: $DC_PLAN_TEXT."
+    return 77
+  fi
+  if [[ "$dc_mise_cache" != "$planned_cache" ]]; then
+    DC_ACT_TEXT="not run: mise cache path changed after it was checked."
+    return 77
+  fi
+  if dc_mise_install_active; then
+    DC_ACT_TEXT="not run: $dc_mise_busy_reason."
+    return 77
+  fi
+  if [[ "${MISE_CACHE_DIR+x}" == x ]]; then
+    had_mise_cache_dir=1
+    saved_mise_cache_dir="$MISE_CACHE_DIR"
+  fi
+  export MISE_CACHE_DIR="$dc_mise_cache"
+  dc_mutate "mise cache clear" mise cache clear || status=$?
+  if [[ "$had_mise_cache_dir" -eq 1 ]]; then
+    export MISE_CACHE_DIR="$saved_mise_cache_dir"
+  else
+    unset MISE_CACHE_DIR
+  fi
+  [[ "$status" -eq 0 ]] || return "$status"
+  if [[ -d "$dc_mise_cache" ]]; then
+    dc_measure_kib "$dc_mise_cache" || after_status=$?
+  else
+    dc_kib=0
+  fi
+  if [[ "$after_status" -eq 0 && "$dc_kib" -le "$before" ]]; then
+    DC_ACT_TEXT="Freed $(dc_format_kib "$((before - dc_kib))")."
+  else
+    DC_ACT_TEXT="The size afterwards could not be measured."
+  fi
+}
+
+# ---- pnpm ----------------------------------------------------------------------
+
+# Returns 0 and sets dc_pnpm_busy_reason when pnpm is actively installing or
+# modifying packages/store (or when the process list cannot be read, failing closed).
+dc_pnpm_active() {
+  local listing pids
+  dc_pnpm_busy_reason=""
+  if ! listing="$(ps -eww -o pid=,command= 2>/dev/null)" || [[ -z "$listing" ]]; then
+    dc_pnpm_busy_reason="running processes could not be listed, so an active pnpm run cannot be ruled out"
+    return 0
+  fi
+  pids="$(LC_ALL=C awk -v self="$$" '
+    {
+      text = $0
+      pid = text
+      sub(/^[ ]*/, "", pid)
+      sub(/[ ].*$/, "", pid)
+      if (pid == self) next
+      sub(/^[ ]*[0-9]+[ ]+/, "", text)
+      text = text " "
+      if (text ~ /^([^ ]*\/)?(pnpm|pnpm-native|corepack)( [^ ]+)* (install|i|install-test|it|add|remove|rm|uninstall|un|update|up|upgrade|store|dlx|create|dedupe|fetch|rebuild|rb|import|link|ln|unlink|prune|patch)[ ]/ ||
+          text ~ /^([^ ]*\/)?pnpx[ ]/ ||
+          text ~ /^([^ ]*\/)?node( [^ ]+)* [^ ]*\/(pnpm|pnpm\.cjs|pnpm\.mjs|corepack|corepack\.js)( [^ ]+)* (install|i|install-test|it|add|remove|rm|uninstall|un|update|up|upgrade|store|dlx|create|dedupe|fetch|rebuild|rb|import|link|ln|unlink|prune|patch)[ ]/ ||
+          text ~ /^([^ ]*\/)?node( [^ ]+)* [^ ]*\/(pnpx|pnpx\.cjs|pnpx\.mjs)[ ]/) {
+        print pid
+      }
+    }' <<<"$listing")"
+  [[ -n "$pids" ]] || return 1
+  dc_pnpm_busy_reason="pnpm is actively running ($(awk '
+    NR <= 3 { printf "%spid %s", (NR > 1 ? ", " : ""), $1 }
+    END { if (NR > 3) printf ", and %d more", NR - 3 }' <<<"$pids"))"
+  return 0
+}
+
+# Re-queries pnpm store path, canonicalizes it, and validates it against every
+# non-pnpm never-touch rule. Sets dc_pnpm_store_dir and dc_pnpm_store.
+dc_pnpm_store_resolve() {
+  local status=0 line_count=0 store=""
+  dc_pnpm_store_dir=""
+  if ! command -v pnpm >/dev/null 2>&1; then
+    DC_PLAN_TEXT="pnpm is not installed"
+    return 1
+  fi
+  dc_query "pnpm store path" pnpm store path || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    DC_PLAN_TEXT="pnpm's store location could not be read"
+    return 1
+  fi
+  line_count="$(awk 'END { print NR + 0 }' "$dc_output")"
+  if [[ "$line_count" -ne 1 ]]; then
+    DC_PLAN_TEXT="pnpm's store location could not be read"
+    return 1
+  fi
+  store="$(head -n 1 "$dc_output")"
+  case "$store" in
+    "" | *[[:cntrl:]]*)
+      DC_PLAN_TEXT="pnpm's store location could not be read"
+      return 1
+      ;;
+    /*) ;;
+    *)
+      DC_PLAN_TEXT="pnpm's store location could not be read"
+      return 1
+      ;;
+  esac
+  if ! dc_canonicalize "$store"; then
+    DC_PLAN_TEXT="pnpm's store location could not be resolved safely"
+    return 1
+  fi
+  store="$dc_canonical"
+  if dc_pnpm_store_path_protected "$store"; then
+    DC_PLAN_TEXT="its store is at a protected path: $DC_PROTECT_REASON"
+    return 1
+  fi
+  dc_pnpm_store="$store"
+  dc_pnpm_store_dir="$store"
+}
+
+dc_plan_pnpm_store() {
+  local status=0
+  dc_pnpm_store_resolve || return 0
+  if dc_pnpm_active; then
+    DC_PLAN_STATE="unavailable"
+    DC_PLAN_TEXT="$dc_pnpm_busy_reason"
+    return 0
+  fi
+  if [[ ! -d "$dc_pnpm_store_dir" ]]; then
+    DC_PLAN_STATE="nothing"
+    DC_PLAN_TEXT="there is no pnpm store yet"
+    return 0
+  fi
+  dc_measure_kib "$dc_pnpm_store_dir" || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    DC_PLAN_TEXT="the pnpm store size could not be measured"
+    return 0
+  fi
+  if [[ "$dc_kib" -eq 0 ]]; then
+    DC_PLAN_STATE="nothing"
+    DC_PLAN_TEXT="the pnpm store is empty"
+    return 0
+  fi
+  dc_pnpm_store_kib="$dc_kib"
+  DC_PLAN_STATE="ready"
+  DC_PLAN_TEXT="$(dc_format_kib "$dc_kib") at $(dc_home_display "$dc_pnpm_store_dir"); unreferenced packages go."
+  DC_PLAN_COMMAND="pnpm store prune"
+  DC_PLAN_KEY="$dc_pnpm_store_dir $dc_kib"
+  DC_PLAN_QUESTION="Prune unreferenced packages from the pnpm store ($(dc_format_kib "$dc_kib") at $(dc_home_display "$dc_pnpm_store_dir"))? Referenced packages stay."
+}
+
+dc_act_pnpm_store() {
+  local before="$dc_pnpm_store_kib" planned_store="$dc_pnpm_store_dir" status=0 after_status=0
+  if ! dc_pnpm_store_resolve; then
+    DC_ACT_TEXT="not run: $DC_PLAN_TEXT."
+    return 77
+  fi
+  if [[ "$dc_pnpm_store_dir" != "$planned_store" ]]; then
+    DC_ACT_TEXT="not run: pnpm store path changed after it was checked."
+    return 77
+  fi
+  if dc_pnpm_active; then
+    DC_ACT_TEXT="not run: $dc_pnpm_busy_reason."
+    return 77
+  fi
+  dc_mutate "pnpm store prune" pnpm store prune || status=$?
+  [[ "$status" -eq 0 ]] || return "$status"
+  if [[ -d "$dc_pnpm_store_dir" ]]; then
+    dc_measure_kib "$dc_pnpm_store_dir" || after_status=$?
+  else
+    dc_kib=0
+  fi
+  if [[ "$after_status" -eq 0 && "$dc_kib" -lt "$before" ]]; then
+    DC_ACT_TEXT="Freed $(dc_format_kib "$((before - dc_kib))") ($(dc_format_kib "$dc_kib") kept)."
+  elif [[ "$after_status" -eq 0 && "$dc_kib" -eq "$before" ]]; then
+    DC_ACT_STATUS="nothing"
+    DC_ACT_TEXT="nothing unreferenced to prune ($(dc_format_kib "$dc_kib") kept)."
   else
     DC_ACT_TEXT="The size afterwards could not be measured."
   fi

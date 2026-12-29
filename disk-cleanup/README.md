@@ -5,7 +5,7 @@ Reference helper for the contract in [docs/disk-cleanup.md](../docs/disk-cleanup
 | File | Role |
 |---|---|
 | `disk-cleanup.sh` | The runner: levels, questions, dry run, report, deadlines, and the never-touch checks. |
-| `shared-steps.sh` | Steps any environment can use: `docker-build-cache`, `docker-images`, `npm-cache`, `t3-scratch`, `trash`. |
+| `shared-steps.sh` | Steps any environment can use: `docker-build-cache`, `docker-images`, `mise-cache`, `npm-cache`, `pnpm-store`, `t3-scratch`, `trash`. |
 | `never-touch.tsv` | The paths cleanup refuses. |
 | `policy.env` | Thresholds and deadlines, each with its reason. |
 | `test-lanes.tsv` | How a running test process is recognized. `test-lane-vectors.tsv` holds the shared vectors. |
@@ -44,9 +44,11 @@ dc_act_yay_cache() { dc_mutate "yay cache" yay -Sc --aur --noconfirm; }
 - `dc_allow_command COMMAND...` names one exact command the steps file runs, and `dc_allow_command_prefix COMMAND...` names one whose later arguments vary. `dc_mutate` refuses anything else, so the whole list stays visible in review. Every later argument of a prefix form is checked against the never-touch list when it runs, including a bare word, which means a path under `$HOME`. A shell, an interpreter, a wrapper, a file remover such as `rm`, or a word that names a protected path is refused in a declaration, and that stops the run before it changes anything.
 - `dc_query LABEL COMMAND...` runs a bounded read-only query, leaves its stdout in the file named by `dc_output`, and returns its status.
 - `dc_sudo_active` returns 0 when `sudo -n` works right now. A step that needs it checks this in its plan, and without it stays not available and says what to run by hand.
-- The levels and lanes of the shared steps are fixed. `trash` and `docker-images` must be `ask`, and `docker-build-cache`, `docker-images`, and `npm-cache` must be `tool`.
+- The levels and lanes of the shared steps are fixed. `trash` and `docker-images` must be `ask`, and `docker-build-cache`, `docker-images`, `mise-cache`, `npm-cache`, and `pnpm-store` must be `tool`.
+- `mise-cache` reports the download cache size (`$MISE_CACHE_DIR`, `$XDG_CACHE_HOME/mise`, `~/Library/Caches/mise` on macOS, or `~/.cache/mise`) and clears unused download archives via `mise cache clear` only, never touching installed runtimes or shims under `~/.local/share/mise`, and stands down while tests run or `mise` is actively installing/updating.
+- `pnpm-store` reports the pnpm store size via `pnpm store path` and prunes unreferenced packages via `pnpm store prune`, standing down while tests run or `pnpm` is actively installing/updating.
 - `t3-scratch` prunes top-level entries under `~/.t3/scratch` only when every file inside the entry is older than `DC_T3_SCRATCH_MAX_AGE_DAYS` (default `7`, override `GROUNDWORK_T3_SCRATCH_MAX_AGE_DAYS`), no `.git` checkout inside it is dirty, stashed, or has unpushed local commits, no live process has an open file or `cwd` inside it (when `lsof` is installed), and the entry is not a symlink (symlinks are never followed outside `~/.t3/scratch`). It works as either `auto` or `ask`.
-- The disk report automatically includes read-only footprint lines for `~/.t3/worktrees`, `~/.t3/scratch`, and `~/.claude/projects` whenever those directories exist; cleanup never deletes worktrees or conversation transcripts.
+- The disk report automatically includes read-only footprint lines for `~/.t3/worktrees`, `~/.t3/scratch` (including stale-entry count when present), `~/.t3/logs`, and `~/.claude/projects` whenever those directories exist, and warns read-only when top-level or one-level nested directories under `~/.cache` or `$XDG_CACHE_HOME` hold a `.git` checkout; cleanup never deletes worktrees, logs, conversation transcripts, or stray checkouts.
 
 Optional functions:
 

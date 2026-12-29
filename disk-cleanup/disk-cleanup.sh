@@ -177,8 +177,10 @@ dc_never_touch_readable() {
 }
 
 # Returns 0 and sets DC_PROTECT_REASON when the path must not be touched.
-dc_path_protected() {
-  local entry why canonical home_canonical dir entry_path
+# When skip_pnpm=1, pnpm-store rules are skipped so pnpm-store can verify its
+# own store path against every other never-touch rule.
+dc_path_protected_check() { # path skip_pnpm
+  local skip_pnpm="$2" entry why canonical home_canonical dir entry_path
   DC_PROTECT_REASON=""
   if ! dc_canonicalize "$1"; then
     DC_PROTECT_REASON="it could not be resolved safely"
@@ -258,9 +260,11 @@ dc_path_protected() {
       return 0
       ;;
     */pnpm/store/* | */.pnpm-store/*)
-      shopt -u nocasematch
-      DC_PROTECT_REASON="it is in a pnpm store, which only pnpm store prune may change"
-      return 0
+      if [[ "$skip_pnpm" -eq 0 ]]; then
+        shopt -u nocasematch
+        DC_PROTECT_REASON="it is in a pnpm store, which only pnpm store prune may change"
+        return 0
+      fi
       ;;
     */docker/volumes/*)
       shopt -u nocasematch
@@ -269,7 +273,7 @@ dc_path_protected() {
       ;;
   esac
   shopt -u nocasematch
-  if [[ -n "${dc_pnpm_store:-}" ]]; then
+  if [[ "$skip_pnpm" -eq 0 && -n "${dc_pnpm_store:-}" ]]; then
     case "$canonical/" in
       "$dc_pnpm_store/"*)
         DC_PROTECT_REASON="it is in the pnpm store, which only pnpm store prune may change"
@@ -295,13 +299,21 @@ dc_path_protected() {
       DC_PROTECT_REASON="it is inside the repo checkout at $dir"
       return 0
     fi
-    if [[ "${dir##*/}" =~ ^v[0-9]+$ && -d "$dir/files" ]]; then
+    if [[ "$skip_pnpm" -eq 0 && "${dir##*/}" =~ ^v[0-9]+$ && -d "$dir/files" ]]; then
       DC_PROTECT_REASON="it is in a pnpm store, which only pnpm store prune may change"
       return 0
     fi
     dir="${dir%/*}"
   done
   return 1
+}
+
+dc_path_protected() {
+  dc_path_protected_check "$1" 0
+}
+
+dc_pnpm_store_path_protected() {
+  dc_path_protected_check "$1" 1
 }
 
 # A wrapper or interpreter could run anything, and a file remover takes any path, so
@@ -311,7 +323,7 @@ dc_tool_can_run_anything() { # tool
   case "$1" in
     *sh | *sh[0-9]* | env | eval | exec | xargs | nohup | nice | ionice | renice | timeout | gtimeout | command | builtin | \
       busybox | toybox | stdbuf | setsid | doas | su | sudo | chroot | script | parallel | watch | find | git | make | \
-      mise | npx | pnpx | bunx | bun | deno | osascript | open | python* | pypy* | perl* | ruby* | node* | php* | lua* | \
+      npx | pnpx | bunx | bun | deno | osascript | open | python* | pypy* | perl* | ruby* | node* | php* | lua* | \
       tclsh* | awk | gawk | mawk | nawk | sed | gsed | rm | rmdir | unlink | mv | cp | ln | dd | tee | install | shred | \
       truncate | rsync | tar | chmod | chown)
       return 0
@@ -386,8 +398,14 @@ dc_command_shape_safe() {
           ;;
       esac
       ;;
+    mise)
+      if [[ "$start" -ne 0 || "${#argv[@]}" -ne 3 || "${argv[1]}" != cache || "${argv[2]}" != clear ]]; then
+        DC_REFUSE_REASON="mise can run arbitrary commands or remove runtimes; only mise cache clear is allowed"
+        return 1
+      fi
+      ;;
     pnpm)
-      if [[ "${#argv[@]}" -ne $((start + 3)) || "${argv[$((start + 1))]}" != store || "${argv[$((start + 2))]}" != prune ]]; then
+      if [[ "$start" -ne 0 || "${#argv[@]}" -ne 3 || "${argv[1]}" != store || "${argv[2]}" != prune ]]; then
         DC_REFUSE_REASON="pnpm stores are on the never-touch list; only pnpm store prune is allowed"
         return 1
       fi
@@ -937,7 +955,7 @@ dc_step() { # level lane id title
       ;;
   esac
   case "$3:$2" in
-    docker-build-cache:any | docker-images:any | npm-cache:any)
+    docker-build-cache:any | docker-images:any | npm-cache:any | mise-cache:any | pnpm-store:any)
       dc_invalid_steps "$3 must stand down while test processes run, so its lane is tool."
       ;;
   esac
@@ -1460,10 +1478,23 @@ dc_report_path() { # label path note
   printf '  %s: %s at %s. %s\n' "$1" "$(dc_format_kib "$dc_kib")" "$(dc_home_display "$2")" "${3:-}"
 }
 
+dc_count_stale_t3_scratch() { # scratch_dir; prints stale top-level count
+  local entry cutoff_mins=$((DC_T3_SCRATCH_MAX_AGE_DAYS * 1440)) stale=0 recent="" status=0
+  while IFS= read -r -d '' entry; do
+    [[ ! -L "$entry" ]] || continue
+    status=0
+    recent="$(find -P "$entry" -mmin "-$cutoff_mins" -print 2>/dev/null)" || status=$?
+    if [[ "$status" -eq 0 && -z "$recent" ]]; then
+      stale=$((stale + 1))
+    fi
+  done < <(find -P "$1" -mindepth 1 -maxdepth 1 ! -name .DS_Store -print0 2>/dev/null)
+  printf '%s\n' "$stale"
+}
+
 # Built-in footprint visibility for AI-agent workspaces and session history.
 # Read-only: never modifies or deletes worktrees or conversation transcripts.
 dc_report_agent_paths() {
-  local path
+  local path stale_count="" stale_note=""
   if [[ ! -L "$HOME/.t3" ]]; then
     path="$HOME/.t3/worktrees"
     if [[ ! -L "$path" && -d "$path" ]]; then
@@ -1472,8 +1503,21 @@ dc_report_agent_paths() {
     fi
     path="$HOME/.t3/scratch"
     if [[ ! -L "$path" && -d "$path" ]]; then
+      dc_temp
+      stale_note=""
+      if dc_bounded "count stale T3 scratch" "$DC_OBSERVE_DEADLINE_SECONDS" "$dc_tempfile" dc_count_stale_t3_scratch "$path"; then
+        stale_count="$(head -n 1 "$dc_tempfile")"
+        if [[ "$stale_count" =~ ^[0-9]+$ && "$stale_count" -gt 0 ]]; then
+          stale_note="$stale_count entry(s) older than ${DC_T3_SCRATCH_MAX_AGE_DAYS}d. "
+        fi
+      fi
       dc_report_path "T3 scratch" "$path" \
-        "Stale entries older than ${DC_T3_SCRATCH_MAX_AGE_DAYS}d can be pruned by the t3-scratch step."
+        "${stale_note}Stale entries older than ${DC_T3_SCRATCH_MAX_AGE_DAYS}d can be pruned by the t3-scratch step."
+    fi
+    path="$HOME/.t3/logs"
+    if [[ ! -L "$path" && -d "$path" ]]; then
+      dc_report_path "T3 logs" "$path" \
+        "Session logs stay; review or prune old logs yourself."
     fi
   fi
   if [[ ! -L "$HOME/.claude" ]]; then
@@ -1485,12 +1529,86 @@ dc_report_agent_paths() {
   fi
 }
 
+dc_single_line() {
+  LC_ALL=C tr '\n\r' '  ' | dc_clean_text
+}
+
+dc_report_cache_git_checkouts_in() { # cache_dir seen_file
+  local cache_dir="$1" seen_file="$2" status=0 git_path repo_dir repo_key repos_file sorted_file count=0 shown=0 line
+  dc_query "scan cache for git checkouts" find -P "$cache_dir" -mindepth 2 -maxdepth 3 -iname .git -print0 || status=$?
+  [[ -s "$dc_output" ]] || return 0
+  dc_temp
+  repos_file="$dc_tempfile"
+  : >"$repos_file"
+  while IFS= read -r -d '' git_path; do
+    repo_dir="${git_path%/*}"
+    [[ -n "$repo_dir" ]] || continue
+    if dc_canonicalize "$repo_dir"; then
+      repo_key="$(printf '%s' "$dc_canonical" | dc_single_line)"
+    else
+      repo_key="$(printf '%s' "$repo_dir" | dc_single_line)"
+    fi
+    if [[ -s "$seen_file" ]] && grep -Fqx -- "$repo_key" "$seen_file"; then
+      continue
+    fi
+    printf '%s\n' "$repo_key" >>"$seen_file"
+    printf '%s\n' "$(dc_home_display "$repo_dir" | dc_single_line)" >>"$repos_file"
+  done <"$dc_output"
+  [[ -s "$repos_file" ]] || return 0
+  dc_temp
+  sorted_file="$dc_tempfile"
+  LC_ALL=C sort -u "$repos_file" >"$sorted_file"
+  count="$(awk 'END { print NR + 0 }' "$sorted_file")"
+  [[ "$count" -gt 0 ]] || return 0
+  printf '  Warning: stray Git checkout(s) found under %s (read-only; move or remove them yourself):\n' \
+    "$(dc_home_display "$cache_dir" | dc_single_line)"
+  while IFS= read -r line; do
+    if [[ "$shown" -lt "$DC_TOP_FOLDERS" ]]; then
+      printf '    %s\n' "$line"
+      shown=$((shown + 1))
+    fi
+  done <"$sorted_file"
+  if [[ "$count" -gt "$DC_TOP_FOLDERS" ]]; then
+    printf '    ... and %s more\n' "$((count - DC_TOP_FOLDERS))"
+  fi
+}
+
+# Read-only warning when top-level or one-level nested directories under ~/.cache
+# or $XDG_CACHE_HOME look like stray Git checkouts rather than tool caches.
+dc_report_cache_git_checkouts() {
+  local default_cache xdg_cache="${XDG_CACHE_HOME:-}" scanned_default=0 seen_file
+  dc_temp
+  seen_file="$dc_tempfile"
+  : >"$seen_file"
+  dc_normalize_slashes "$HOME/.cache"
+  default_cache="$dc_normalized"
+  if [[ ! -L "$default_cache" && -d "$default_cache" ]]; then
+    scanned_default=1
+    dc_report_cache_git_checkouts_in "$default_cache" "$seen_file"
+  fi
+  if [[ -n "$xdg_cache" ]]; then
+    case "$xdg_cache" in
+      *[[:cntrl:]]*) return 0 ;;
+      /*) ;;
+      *) return 0 ;;
+    esac
+    dc_normalize_slashes "$xdg_cache"
+    xdg_cache="$dc_normalized"
+    if [[ ! -L "$xdg_cache" && -d "$xdg_cache" ]]; then
+      if [[ "$scanned_default" -eq 0 || ! "$xdg_cache" -ef "$default_cache" ]]; then
+        dc_report_cache_git_checkouts_in "$xdg_cache" "$seen_file"
+      fi
+    fi
+  fi
+}
+
 dc_report() {
   echo
   echo "Disk report"
   dc_report_free_space
   dc_report_folders
   dc_report_agent_paths
+  dc_report_cache_git_checkouts
   if declare -F dc_adapter_report_paths >/dev/null; then
     dc_adapter_report_paths || echo "  Some extra report lines could not be produced."
   fi
