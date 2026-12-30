@@ -1478,23 +1478,35 @@ dc_report_path() { # label path note
   printf '  %s: %s at %s. %s\n' "$1" "$(dc_format_kib "$dc_kib")" "$(dc_home_display "$2")" "${3:-}"
 }
 
-dc_count_stale_t3_scratch() { # scratch_dir; prints stale top-level count
-  local entry cutoff_mins=$((DC_T3_SCRATCH_MAX_AGE_DAYS * 1440)) stale=0 recent="" status=0
+dc_count_stale_t3_scratch() { # scratch_dir; prints "<eligible> <kept_old>"
+  local entry reason="" cutoff_mins=$((DC_T3_SCRATCH_MAX_AGE_DAYS * 1440))
+  local eligible=0 kept_old=0 recent="" status=0
   while IFS= read -r -d '' entry; do
-    [[ ! -L "$entry" ]] || continue
-    status=0
-    recent="$(find -P "$entry" -mmin "-$cutoff_mins" -print 2>/dev/null)" || status=$?
-    if [[ "$status" -eq 0 && -z "$recent" ]]; then
-      stale=$((stale + 1))
+    if reason="$(dc_t3_scratch_entry_reason "$entry")"; then
+      eligible=$((eligible + 1))
+    else
+      case "$reason" in
+        recent) ;;
+        symlink | unreadable)
+          status=0
+          recent="$(find -P "$entry" -maxdepth 0 -mmin "-$cutoff_mins" -print 2>/dev/null)" || status=$?
+          if [[ "$status" -eq 0 && -z "$recent" ]]; then
+            kept_old=$((kept_old + 1))
+          fi
+          ;;
+        *)
+          kept_old=$((kept_old + 1))
+          ;;
+      esac
     fi
   done < <(find -P "$1" -mindepth 1 -maxdepth 1 ! -name .DS_Store -print0 2>/dev/null)
-  printf '%s\n' "$stale"
+  printf '%s %s\n' "$eligible" "$kept_old"
 }
 
 # Built-in footprint visibility for AI-agent workspaces and session history.
 # Read-only: never modifies or deletes worktrees or conversation transcripts.
 dc_report_agent_paths() {
-  local path stale_count="" stale_note=""
+  local path eligible_count=0 kept_old_count=0 stale_note=""
   if [[ ! -L "$HOME/.t3" ]]; then
     path="$HOME/.t3/worktrees"
     if [[ ! -L "$path" && -d "$path" ]]; then
@@ -1504,15 +1516,22 @@ dc_report_agent_paths() {
     path="$HOME/.t3/scratch"
     if [[ ! -L "$path" && -d "$path" ]]; then
       dc_temp
-      stale_note=""
+      eligible_count=0
+      kept_old_count=0
+      stale_note="Entries older than ${DC_T3_SCRATCH_MAX_AGE_DAYS}d with no active handles or unpushed Git work are pruned by the t3-scratch step."
       if dc_bounded "count stale T3 scratch" "$DC_OBSERVE_DEADLINE_SECONDS" "$dc_tempfile" dc_count_stale_t3_scratch "$path"; then
-        stale_count="$(head -n 1 "$dc_tempfile")"
-        if [[ "$stale_count" =~ ^[0-9]+$ && "$stale_count" -gt 0 ]]; then
-          stale_note="$stale_count entry(s) older than ${DC_T3_SCRATCH_MAX_AGE_DAYS}d. "
+        IFS=' ' read -r eligible_count kept_old_count <"$dc_tempfile" || true
+        if [[ "$eligible_count" =~ ^[0-9]+$ && "$kept_old_count" =~ ^[0-9]+$ ]]; then
+          if [[ "$eligible_count" -gt 0 && "$kept_old_count" -eq 0 ]]; then
+            stale_note="$eligible_count stale entry(s) older than ${DC_T3_SCRATCH_MAX_AGE_DAYS}d can be pruned by the t3-scratch step."
+          elif [[ "$eligible_count" -eq 0 && "$kept_old_count" -gt 0 ]]; then
+            stale_note="$kept_old_count entry(s) older than ${DC_T3_SCRATCH_MAX_AGE_DAYS}d kept (active, symlinked, unreadable, or dirty/unpushed Git work)."
+          elif [[ "$eligible_count" -gt 0 && "$kept_old_count" -gt 0 ]]; then
+            stale_note="$eligible_count stale entry(s) older than ${DC_T3_SCRATCH_MAX_AGE_DAYS}d can be pruned by the t3-scratch step; $kept_old_count kept (active, symlinked, unreadable, or dirty/unpushed Git work)."
+          fi
         fi
       fi
-      dc_report_path "T3 scratch" "$path" \
-        "${stale_note}Stale entries older than ${DC_T3_SCRATCH_MAX_AGE_DAYS}d can be pruned by the t3-scratch step."
+      dc_report_path "T3 scratch" "$path" "$stale_note"
     fi
     path="$HOME/.t3/logs"
     if [[ ! -L "$path" && -d "$path" ]]; then
@@ -1533,15 +1552,147 @@ dc_single_line() {
   LC_ALL=C tr '\n\r' '  ' | dc_clean_text
 }
 
+dc_paths_overlap() { # canonical_a canonical_b
+  local a="$1" b="$2" dir
+  case "$a/" in
+    "$b/"*) return 0 ;;
+  esac
+  case "$b/" in
+    "$a/"*) return 0 ;;
+  esac
+  if [[ -e "$b" ]]; then
+    dir="$a"
+    while [[ -n "$dir" && "$dir" != "/" ]]; do
+      if [[ -e "$dir" && "$dir" -ef "$b" ]]; then
+        return 0
+      fi
+      dir="${dir%/*}"
+    done
+  fi
+  if [[ -e "$a" ]]; then
+    dir="$b"
+    while [[ -n "$dir" && "$dir" != "/" ]]; do
+      if [[ -e "$dir" && "$dir" -ef "$a" ]]; then
+        return 0
+      fi
+      dir="${dir%/*}"
+    done
+  fi
+  return 1
+}
+
+# Read-only hint when a legacy ~/.pnpm-store directory coexists alongside a
+# different active pnpm store. Never modifies or deletes either store.
+dc_report_legacy_pnpm_store() {
+  local legacy="$HOME/.pnpm-store" legacy_real="" active_store="" candidate=""
+  local env_store="" pnpm_home="${PNPM_HOME:-}" pnpm_home_real="" xdg_data="${XDG_DATA_HOME:-}"
+  [[ ! -L "$legacy" && -d "$legacy" ]] || return 0
+  dc_canonicalize "$legacy" || return 0
+  legacy_real="$dc_canonical"
+  if [[ "${dc_pnpm_store_loaded:-0}" -eq 0 ]]; then
+    dc_load_pnpm_store
+  fi
+  if [[ "${dc_pnpm_store_failed:-0}" -ne 0 ]]; then
+    return 0
+  fi
+  if [[ -n "${dc_pnpm_store:-}" ]]; then
+    if dc_paths_overlap "$dc_pnpm_store" "$legacy_real"; then
+      return 0
+    fi
+    if [[ -d "$dc_pnpm_store" ]]; then
+      active_store="$dc_pnpm_store"
+    fi
+  elif command -v pnpm >/dev/null 2>&1; then
+    return 0
+  else
+    for env_store in "${NPM_CONFIG_STORE_DIR:-}" "${npm_config_store_dir:-}"; do
+      [[ -n "$env_store" ]] || continue
+      case "$env_store" in
+        *[[:cntrl:]]*) return 0 ;;
+      esac
+      dc_canonicalize "$env_store" || return 0
+      if dc_paths_overlap "$dc_canonical" "$legacy_real"; then
+        return 0
+      fi
+      if [[ -z "$active_store" && -d "$dc_canonical" ]]; then
+        active_store="$dc_canonical"
+      fi
+    done
+    if [[ -n "$pnpm_home" ]]; then
+      case "$pnpm_home" in
+        *[[:cntrl:]]*) return 0 ;;
+      esac
+      dc_canonicalize "$pnpm_home" || return 0
+      pnpm_home_real="$dc_canonical"
+      if dc_paths_overlap "$pnpm_home_real" "$legacy_real"; then
+        return 0
+      fi
+      dc_canonicalize "${pnpm_home_real%/}/store" || return 0
+      if dc_paths_overlap "$dc_canonical" "$legacy_real"; then
+        return 0
+      fi
+      if [[ -z "$active_store" ]]; then
+        if [[ -d "$dc_canonical" ]]; then
+          active_store="$dc_canonical"
+        elif [[ -d "$pnpm_home_real" ]]; then
+          active_store="$pnpm_home_real"
+        fi
+      fi
+    fi
+    if [[ -n "$xdg_data" ]]; then
+      case "$xdg_data" in
+        *[[:cntrl:]]*) return 0 ;;
+      esac
+      dc_canonicalize "${xdg_data%/}/pnpm/store" || return 0
+      if dc_paths_overlap "$dc_canonical" "$legacy_real"; then
+        return 0
+      fi
+      if [[ -z "$active_store" && -d "$dc_canonical" ]]; then
+        active_store="$dc_canonical"
+      fi
+    fi
+    if [[ -z "$active_store" ]]; then
+      for candidate in \
+        "$HOME/.local/share/pnpm/store" \
+        "$HOME/Library/pnpm/store"; do
+        if [[ -d "$candidate" ]] && dc_canonicalize "$candidate" && ! dc_paths_overlap "$dc_canonical" "$legacy_real"; then
+          active_store="$dc_canonical"
+          break
+        fi
+      done
+    fi
+  fi
+  [[ -n "$active_store" ]] || return 0
+  dc_report_path "Legacy pnpm store" "$legacy" \
+    "Active pnpm uses $(dc_home_display "$active_store" | dc_single_line); verify no older worktrees still hardlink or symlink into ~/.pnpm-store before removing it manually."
+}
+
+# Scans top-level and one-level nested directories under cache_dir for .git
+# entries, pruning known package-manager and editor-plugin cache roots at depth 1.
+dc_scan_cache_git_checkouts() { # cache_dir
+  cd -P -- "$1" 2>/dev/null || return 1
+  find -P . -maxdepth 3 \
+    \( -ipath './.git' \
+      -o -ipath './yay' -o -ipath './paru' -o -ipath './uv' -o -ipath './pip' \
+      -o -ipath './pre-commit' -o -ipath './cargo' -o -ipath './go' \
+      -o -ipath './Homebrew' -o -ipath './nvim' -o -ipath './tmux' \) -prune \
+    -o -iname .git -print0 2>/dev/null
+}
+
 dc_report_cache_git_checkouts_in() { # cache_dir seen_file
   local cache_dir="$1" seen_file="$2" status=0 git_path repo_dir repo_key repos_file sorted_file count=0 shown=0 line
-  dc_query "scan cache for git checkouts" find -P "$cache_dir" -mindepth 2 -maxdepth 3 -iname .git -print0 || status=$?
+  dc_temp
+  dc_output="$dc_tempfile"
+  dc_bounded "scan cache for git checkouts" "$DC_OBSERVE_DEADLINE_SECONDS" "$dc_output" \
+    dc_scan_cache_git_checkouts "$cache_dir" || status=$?
   [[ -s "$dc_output" ]] || return 0
   dc_temp
   repos_file="$dc_tempfile"
   : >"$repos_file"
   while IFS= read -r -d '' git_path; do
-    repo_dir="${git_path%/*}"
+    git_path="${git_path#./}"
+    [[ "$git_path" == */* ]] || continue
+    repo_dir="${cache_dir%/}/${git_path%/*}"
     [[ -n "$repo_dir" ]] || continue
     if dc_canonicalize "$repo_dir"; then
       repo_key="$(printf '%s' "$dc_canonical" | dc_single_line)"
@@ -1608,6 +1759,7 @@ dc_report() {
   dc_report_free_space
   dc_report_folders
   dc_report_agent_paths
+  dc_report_legacy_pnpm_store
   dc_report_cache_git_checkouts
   if declare -F dc_adapter_report_paths >/dev/null; then
     dc_adapter_report_paths || echo "  Some extra report lines could not be produced."
@@ -1622,8 +1774,12 @@ dc_report() {
 
 # Default stores are recognized by path and shape. A store configured elsewhere needs
 # pnpm's own answer.
+dc_pnpm_store_loaded=0
+dc_pnpm_store_failed=0
 dc_load_pnpm_store() {
   local status=0 store
+  dc_pnpm_store_loaded=1
+  dc_pnpm_store_failed=0
   dc_pnpm_store=""
   command -v pnpm >/dev/null 2>&1 || return 0
   dc_query "pnpm store path" pnpm store path || status=$?
@@ -1637,6 +1793,7 @@ dc_load_pnpm_store() {
       fi
       ;;
   esac
+  dc_pnpm_store_failed=1
   dc_pnpm_note="pnpm's store location could not be read, so only its usual locations and shape are recognized."
 }
 
