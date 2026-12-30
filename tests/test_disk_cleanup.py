@@ -2694,7 +2694,7 @@ dc_adapter_steps() {
         self.assertIn("at ~/.t3/worktrees.", report.stdout)
         self.assertIn("T3 scratch:", report.stdout)
         self.assertIn("at ~/.t3/scratch.", report.stdout)
-        self.assertIn("1 entry(s) older than 7d.", report.stdout)
+        self.assertIn("1 stale entry(s) older than 7d can be pruned by the t3-scratch step.", report.stdout)
         self.assertIn("T3 logs:", report.stdout)
         self.assertIn("at ~/.t3/logs.", report.stdout)
         self.assertIn("Claude project sessions:", report.stdout)
@@ -2779,6 +2779,131 @@ dc_adapter_steps() {
         self.assertEqual(sym_default.returncode, 0, sym_default.stderr)
         self.assertIn("Warning: stray Git checkout(s) found under ~/alt-cache", sym_default.stdout)
         self.assertIn("~/alt-cache/xdg-stray", sym_default.stdout)
+
+    def test_known_tool_cache_roots_excluded_from_stray_git_scan(self):
+        excluded_roots = (
+            "yay", "paru", "uv", "pip", "pre-commit",
+            "cargo", "go", "Homebrew", "nvim", "tmux",
+        )
+        xdg_cache = self.home / "xdg-tool-cache"
+        for root_name in excluded_roots:
+            (self.home / ".cache" / root_name / "pkg/.git").mkdir(parents=True)
+            (xdg_cache / root_name / "pkg/.git").mkdir(parents=True)
+        # Lowercase variant of Homebrew is also pruned case-insensitively.
+        (self.home / ".cache/homebrew/tap-clone/.git").mkdir(parents=True)
+        (xdg_cache / "homebrew/tap-clone/.git").mkdir(parents=True)
+
+        # Only tool-owned caches exist -> zero stray Git warnings.
+        clean = self.run_steps("--report-only", env={"XDG_CACHE_HOME": str(xdg_cache)})
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        self.assertNotIn("stray Git checkout", clean.stdout)
+
+        # Real stray agent checkouts under both ~/.cache and $XDG_CACHE_HOME still warn,
+        # including a stray checkout nested under a non-tool parent whose child happens to be named nvim.
+        stray_default = (
+            "wt-10902",
+            "sr-123",
+            "review-1/head",
+            "issue-11829-scratch/wt",
+            "scratch-11827/repo",
+            "scratch-11827/nvim",
+        )
+        for rel in stray_default:
+            (self.home / ".cache" / rel / ".git").mkdir(parents=True)
+        (xdg_cache / "wt-xdg/.git").mkdir(parents=True)
+        (xdg_cache / "review-2/head/.git").mkdir(parents=True)
+
+        report = self.run_steps("--report-only", env={"XDG_CACHE_HOME": str(xdg_cache)})
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertIn("Warning: stray Git checkout(s) found under ~/.cache", report.stdout)
+        for rel in stray_default:
+            self.assertIn(f"~/.cache/{rel}", report.stdout)
+        self.assertIn("Warning: stray Git checkout(s) found under ~/xdg-tool-cache", report.stdout)
+        self.assertIn("~/xdg-tool-cache/wt-xdg", report.stdout)
+        self.assertIn("~/xdg-tool-cache/review-2/head", report.stdout)
+        self.assertNotIn("tap-clone", report.stdout)
+        for root_name in excluded_roots:
+            self.assertNotIn(f"~/.cache/{root_name}/", report.stdout)
+            self.assertNotIn(f"~/xdg-tool-cache/{root_name}/", report.stdout)
+
+    def test_t3_scratch_report_distinguishes_prunable_and_kept_old_entries(self):
+        self.link_git()
+        scratch = self.home / ".t3/scratch"
+        scratch.mkdir(parents=True)
+
+        # 0 eligible, 0 kept_old -> clean static summary without claiming stale entries exist.
+        recent = scratch / "recent-only"
+        self.fill(recent / "note.txt", 8)
+        empty_old = self.run_steps("--report-only")
+        self.assertEqual(empty_old.returncode, 0, empty_old.stderr)
+        self.assertIn(
+            "Entries older than 7d with no active handles or unpushed Git work are pruned by the t3-scratch step.",
+            empty_old.stdout,
+        )
+        self.assertNotIn("can be pruned by the t3-scratch step", empty_old.stdout)
+
+        # Mixed case: 1 prunable >7d entry + 1 kept >7d dirty Git entry + 1 kept >7d symlink.
+        prunable = scratch / "old-prunable"
+        self.fill(prunable / "tmp.txt", 16)
+        self.age_tree(prunable, 10)
+
+        dirty_repo = scratch / "old-dirty-repo"
+        dirty_repo.mkdir()
+        self.run_git("init", cwd=dirty_repo)
+        (dirty_repo / "wip.txt").write_text("uncommitted\n")
+        self.age_tree(dirty_repo, 10)
+
+        outside = self.home / "outside-target"
+        self.fill(outside / "keep.txt", 8)
+        old_link = scratch / "old-symlink"
+        old_link.symlink_to(outside)
+        self.age_tree(old_link, 10)
+
+        mixed_report = self.run_steps("--report-only")
+        self.assertEqual(mixed_report.returncode, 0, mixed_report.stderr)
+        self.assertIn(
+            "1 stale entry(s) older than 7d can be pruned by the t3-scratch step; "
+            "2 kept (active, symlinked, unreadable, or dirty/unpushed Git work).",
+            mixed_report.stdout,
+        )
+
+        # Run t3-scratch: prunes the 1 eligible entry and keeps the 2 protected >7d entries.
+        # The post-prune Disk report must NOT claim t3-scratch can prune the kept entries.
+        run_after = self.run_steps()
+        self.assertEqual(run_after.returncode, 0, run_after.stderr)
+        self.assertIn("T3 scratch: cleared. Removed 1 entry(s)", run_after.stdout)
+        self.assertFalse(prunable.exists())
+        self.assertTrue(dirty_repo.exists())
+        self.assertTrue(old_link.is_symlink())
+        report_section = run_after.stdout.split("Disk report", 1)[1]
+        self.assertIn(
+            "2 entry(s) older than 7d kept (active, symlinked, unreadable, or dirty/unpushed Git work).",
+            report_section,
+        )
+        self.assertNotIn("can be pruned by the t3-scratch step", report_section)
+
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses chmod 000")
+    def test_t3_scratch_report_counts_only_old_unreadable_entries(self):
+        scratch = self.home / ".t3/scratch"
+        recent_unreadable = scratch / "recent-unreadable"
+        stale_unreadable = scratch / "stale-unreadable"
+        (recent_unreadable / "locked").mkdir(parents=True)
+        (stale_unreadable / "locked").mkdir(parents=True)
+        self.fill(recent_unreadable / "locked/file.txt", 4)
+        self.fill(stale_unreadable / "locked/file.txt", 4)
+        self.age_tree(stale_unreadable, 10)
+
+        for locked in (recent_unreadable / "locked", stale_unreadable / "locked"):
+            self.addCleanup(lambda p=locked: p.exists() and p.chmod(0o700))
+            locked.chmod(0o000)
+
+        report = self.run_steps("--report-only")
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertIn(
+            "1 entry(s) older than 7d kept (active, symlinked, unreadable, or dirty/unpushed Git work).",
+            report.stdout,
+        )
+        self.assertNotIn("can be pruned by the t3-scratch step", report.stdout)
 
 
 class MiseCacheTest(Fixture):
@@ -3125,6 +3250,87 @@ dc_adapter_steps() {
             self.assertEqual(busy_run.returncode, 0, (cmd, busy_run.stderr))
             self.assertIn(f"pnpm is actively running (pid {pid})", busy_run.stdout, cmd)
             self.assertFalse([c for c in self.commands() if "prune" in c], cmd)
+
+    def test_legacy_pnpm_store_report_is_read_only_and_skips_when_active(self):
+        legacy = self.home / ".pnpm-store"
+        active = self.home / ".local/share/pnpm/store/v11"
+        self.fill(legacy / "v3/files/00/old.bin", 32)
+        self.fill(active / "files/00/cur.bin", 32)
+
+        # Coexisting ~/.pnpm-store with active pnpm at ~/.local/share/pnpm/store/v11 -> report hint.
+        self.write_pnpm(str(active))
+        report = self.run_steps("--report-only")
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertIn("Legacy pnpm store:", report.stdout)
+        self.assertIn("at ~/.pnpm-store.", report.stdout)
+        self.assertIn("~/.local/share/pnpm/store/v11", report.stdout)
+        self.assertIn("verify no older worktrees still hardlink or symlink into ~/.pnpm-store", report.stdout)
+        self.assertTrue((legacy / "v3/files/00/old.bin").exists())
+        self.assertFalse([c for c in self.commands() if "prune" in c])
+
+        # Also works without pnpm installed via standard XDG/macOS store fallback.
+        (self.bin / "pnpm").unlink()
+        fallback = self.run_steps("--report-only")
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertIn("Legacy pnpm store:", fallback.stdout)
+        self.assertIn("at ~/.pnpm-store.", fallback.stdout)
+
+        # When ~/.pnpm-store IS the active pnpm store path (exact or child v3), do NOT print the hint.
+        for active_legacy in (legacy, legacy / "v3"):
+            self.write_pnpm(str(active_legacy))
+            same = self.run_steps("--report-only")
+            self.assertEqual(same.returncode, 0, same.stderr)
+            self.assertNotIn("Legacy pnpm store:", same.stdout, active_legacy)
+
+        # Symlinked ~/.pnpm-store is never reported as a legacy store.
+        target = self.home / "real-legacy-store"
+        shutil.move(str(legacy), str(target))
+        legacy.symlink_to(target)
+        self.write_pnpm(str(active))
+        sym = self.run_steps("--report-only")
+        self.assertEqual(sym.returncode, 0, sym.stderr)
+        self.assertNotIn("Legacy pnpm store:", sym.stdout)
+
+    def test_legacy_pnpm_store_report_fails_closed_and_honors_env_overrides(self):
+        legacy = self.home / ".pnpm-store"
+        default_active = self.home / ".local/share/pnpm/store/v11"
+        self.fill(legacy / "v3/files/00/old.bin", 32)
+        self.fill(default_active / "files/00/cur.bin", 32)
+
+        # (a) pnpm on PATH whose `pnpm store path` fails under --report-only:
+        # offline env vars are set and Legacy pnpm store is suppressed (fail closed).
+        self.write_tool(
+            "pnpm",
+            '#!/bin/bash\n'
+            'printf "pnpm %s net=%s offline=%s\\n" "$*" "${COREPACK_ENABLE_NETWORK:-}" "${MISE_OFFLINE:-}" >>"$FAKE_LOG"\n'
+            'exit 1\n',
+        )
+        failed = self.run_steps("--report-only")
+        self.assertEqual(failed.returncode, 0, failed.stderr)
+        self.assertIn("pnpm store path net=0 offline=1", self.commands())
+        self.assertNotIn("Legacy pnpm store:", failed.stdout)
+
+        # (b) pnpm absent: env overrides overlapping ~/.pnpm-store suppress the hint
+        # even when ~/.local/share/pnpm/store exists on disk.
+        (self.bin / "pnpm").unlink()
+        for label, extra_env in (
+            ("NPM_CONFIG_STORE_DIR", {"NPM_CONFIG_STORE_DIR": str(legacy)}),
+            ("npm_config_store_dir", {"npm_config_store_dir": str(legacy / "v3")}),
+            ("PNPM_HOME", {"PNPM_HOME": str(legacy)}),
+            ("XDG_DATA_HOME", {"XDG_DATA_HOME": str(legacy)}),
+        ):
+            suppressed = self.run_steps("--report-only", env=extra_env)
+            self.assertEqual(suppressed.returncode, 0, (label, suppressed.stderr))
+            self.assertNotIn("Legacy pnpm store:", suppressed.stdout, label)
+
+        # XDG_DATA_HOME pointing to an existing custom store takes precedence over stale default paths.
+        custom_xdg = self.home / "custom-xdg-data"
+        custom_store = custom_xdg / "pnpm/store"
+        self.fill(custom_store / "v11/files/00/a.bin", 16)
+        xdg_report = self.run_steps("--report-only", env={"XDG_DATA_HOME": str(custom_xdg)})
+        self.assertEqual(xdg_report.returncode, 0, xdg_report.stderr)
+        self.assertIn("Legacy pnpm store:", xdg_report.stdout)
+        self.assertIn("Active pnpm uses ~/custom-xdg-data/pnpm/store;", xdg_report.stdout)
 
 
 class DocsTest(unittest.TestCase):
