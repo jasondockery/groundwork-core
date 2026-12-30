@@ -3332,6 +3332,52 @@ dc_adapter_steps() {
         self.assertIn("Legacy pnpm store:", xdg_report.stdout)
         self.assertIn("Active pnpm uses ~/custom-xdg-data/pnpm/store;", xdg_report.stdout)
 
+    def test_legacy_pnpm_store_pnpm_home_requires_store_subdir_and_fails_closed_on_overlap(self):
+        legacy = self.home / ".pnpm-store"
+        default_active = self.home / ".local/share/pnpm/store/v11"
+        self.fill(legacy / "v3/files/00/old.bin", 32)
+        self.fill(default_active / "files/00/cur.bin", 32)
+        if (self.bin / "pnpm").exists():
+            (self.bin / "pnpm").unlink()
+
+        # PNPM_HOME overlapping ~/.pnpm-store with a store/ subdir suppresses the hint.
+        self.fill(legacy / "store/v11/files/00/nested.bin", 16)
+        overlap_with_store = self.run_steps("--report-only", env={"PNPM_HOME": str(legacy)})
+        self.assertEqual(overlap_with_store.returncode, 0, overlap_with_store.stderr)
+        self.assertNotIn("Legacy pnpm store:", overlap_with_store.stdout)
+        shutil.rmtree(legacy / "store")
+
+        # Separate existing PNPM_HOME with a store/ subdir uses PNPM_HOME/store.
+        custom_home = self.home / "custom-pnpm-home"
+        self.fill(custom_home / "store/v11/files/00/a.bin", 16)
+        with_store = self.run_steps("--report-only", env={"PNPM_HOME": str(custom_home)})
+        self.assertEqual(with_store.returncode, 0, with_store.stderr)
+        self.assertIn("Legacy pnpm store:", with_store.stdout)
+        self.assertIn("Active pnpm uses ~/custom-pnpm-home/store;", with_store.stdout)
+
+        # Separate existing PNPM_HOME without a store/ subdir falls through to the real default store
+        # instead of treating bare PNPM_HOME as an active store.
+        shutil.rmtree(custom_home / "store")
+        without_store = self.run_steps("--report-only", env={"PNPM_HOME": str(custom_home)})
+        self.assertEqual(without_store.returncode, 0, without_store.stderr)
+        self.assertIn("Legacy pnpm store:", without_store.stdout)
+        self.assertIn("Active pnpm uses ~/.local/share/pnpm/store;", without_store.stdout)
+        self.assertNotIn("Active pnpm uses ~/custom-pnpm-home;", without_store.stdout)
+
+        # Separate existing PNPM_HOME without a store/ subdir and no other store on disk
+        # suppresses the hint rather than fabricating PNPM_HOME as an active store.
+        shutil.rmtree(self.home / ".local/share/pnpm/store")
+        no_store_anywhere = self.run_steps("--report-only", env={"PNPM_HOME": str(custom_home)})
+        self.assertEqual(no_store_anywhere.returncode, 0, no_store_anywhere.stderr)
+        self.assertNotIn("Legacy pnpm store:", no_store_anywhere.stdout)
+
+        # PNPM_HOME/store symlinking to ~/.pnpm-store fails closed even if another store exists.
+        self.fill(default_active / "files/00/cur.bin", 32)
+        (custom_home / "store").symlink_to(legacy)
+        symlink_overlap = self.run_steps("--report-only", env={"PNPM_HOME": str(custom_home)})
+        self.assertEqual(symlink_overlap.returncode, 0, symlink_overlap.stderr)
+        self.assertNotIn("Legacy pnpm store:", symlink_overlap.stdout)
+
 
 class DocsTest(unittest.TestCase):
     def test_contract_states_the_thresholds_the_policy_uses(self):

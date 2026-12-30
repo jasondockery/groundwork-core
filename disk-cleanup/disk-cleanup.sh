@@ -1631,12 +1631,8 @@ dc_report_legacy_pnpm_store() {
       if dc_paths_overlap "$dc_canonical" "$legacy_real"; then
         return 0
       fi
-      if [[ -z "$active_store" ]]; then
-        if [[ -d "$dc_canonical" ]]; then
-          active_store="$dc_canonical"
-        elif [[ -d "$pnpm_home_real" ]]; then
-          active_store="$pnpm_home_real"
-        fi
+      if [[ -z "$active_store" && -d "$dc_canonical" ]]; then
+        active_store="$dc_canonical"
       fi
     fi
     if [[ -n "$xdg_data" ]]; then
